@@ -16,8 +16,8 @@ const mocks = vi.hoisted(() => {
       handlers[key].push(cb);
       return channelMock;
     }),
-    subscribe: vi.fn((cb: (status: string) => void) => {
-      cb('SUBSCRIBED');
+    subscribe: vi.fn((cb?: (status: string) => void) => {
+      cb?.('SUBSCRIBED');
       return channelMock;
     }),
     presenceState: vi.fn(() => presenceStateObj),
@@ -131,6 +131,7 @@ vi.mock('../lib/supabase', () => ({
   },
 }));
 
+import { supabase } from '../lib/supabase';
 import {
   LibraryPresenceClient,
   computeOccupantDuration,
@@ -784,5 +785,221 @@ describe('Multiplayer LibraryPresenceClient', () => {
 
     off();
     vi.useRealTimers();
+  });
+
+  it('keeps walking avatars visible across Phoenix presence track diffs and initial sync before peer track arrives', () => {
+    vi.useFakeTimers();
+    const client = new LibraryPresenceClient();
+    let avatars: RemoteAvatarState[] = [];
+    const baseNow = 1_770_000_000_000;
+    vi.setSystemTime(baseNow);
+
+    const off = client.connect(
+      'viewer-user',
+      () => undefined,
+      undefined,
+      undefined,
+      (nextAvatars) => {
+        avatars = nextAvatars;
+      }
+    );
+
+    // Peer starts walking via Broadcast before their Presence track reaches viewer's presenceState
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'walker-1',
+        displayName: 'Walker One',
+        avatarColor: '#10b981',
+        x: 0.8,
+        z: -0.6,
+        rotationY: 0.25,
+        isMoving: true,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: baseNow + 100,
+      },
+    });
+    expect(avatars.find((a) => a.userId === 'walker-1')).toBeDefined();
+
+    // Presence sync fires before walker-1 is present in presenceState -> must NOT wipe walker-1
+    mocks.setPresenceState({
+      'viewer-user': [{ userId: 'viewer-user', displayName: 'Viewer', ts: baseNow }],
+    });
+    mocks.emit('presence:sync');
+    expect(avatars.find((a) => a.userId === 'walker-1')).toBeDefined();
+
+    // Now walker-1 enters presenceState, then triggers a state update causing Phoenix Presence to emit
+    // a `leave` diff for the old phx_ref while currentPresences still holds the active entry
+    mocks.setPresenceState({
+      'viewer-user': [{ userId: 'viewer-user', displayName: 'Viewer', ts: baseNow }],
+      'walker-1': [
+        {
+          userId: 'walker-1',
+          displayName: 'Walker One',
+          avatarColor: '#10b981',
+          x: 1.5,
+          z: -0.9,
+          rotationY: 0.4,
+          isMoving: true,
+          deskIndex: null,
+          studyMode: 'book',
+          isStudying: false,
+          isPaused: false,
+          ts: baseNow + 50,
+        },
+      ],
+    });
+    mocks.emit('presence:sync');
+    expect(avatars.find((a) => a.userId === 'walker-1')?.x).toBe(0.8);
+
+    mocks.emit('presence:leave', {
+      key: 'walker-1',
+      currentPresences: [{ userId: 'walker-1', phx_ref: 'new-ref' }],
+      leftPresences: [{ userId: 'walker-1', phx_ref: 'old-ref' }],
+    });
+    expect(avatars.find((a) => a.userId === 'walker-1')).toBeDefined();
+
+    // True disconnect passes empty currentPresences -> removes walker-1 cleanly
+    mocks.emit('presence:leave', {
+      key: 'walker-1',
+      currentPresences: [],
+      leftPresences: [{ userId: 'walker-1', phx_ref: 'new-ref' }],
+    });
+    expect(avatars.find((a) => a.userId === 'walker-1')).toBeUndefined();
+
+    // Walking start/stop does not call channel.track (avoids presence diff churn), but broadcasts stop immediately
+    mocks.trackSpy.mockClear();
+    mocks.sendSpy.mockClear();
+    client.publishAvatarState({
+      userId: 'viewer-user',
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      x: 0,
+      z: 0,
+      rotationY: 0,
+      isMoving: false,
+      deskIndex: null,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    mocks.trackSpy.mockClear();
+    mocks.sendSpy.mockClear();
+
+    client.publishAvatarState({
+      userId: 'viewer-user',
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      x: 0.5,
+      z: 0.5,
+      rotationY: 0.2,
+      isMoving: true,
+      deskIndex: null,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    client.publishAvatarState({
+      userId: 'viewer-user',
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      x: 0.6,
+      z: 0.6,
+      rotationY: 0.2,
+      isMoving: false,
+      deskIndex: null,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    expect(mocks.trackSpy).not.toHaveBeenCalled();
+    expect(mocks.sendSpy).toHaveBeenCalledTimes(2);
+
+    off();
+    vi.useRealTimers();
+  });
+
+  it('broadcasts desk_state optimistically before reserve RPC completes and rolls back on conflict', async () => {
+    const client = new LibraryPresenceClient();
+    const off = client.connect('self-user', () => undefined);
+
+    expect(vi.mocked(supabase!.channel)).toHaveBeenCalledWith(
+      'studyhub-library-room-v1',
+      expect.any(Object)
+    );
+    expect(vi.mocked(supabase!.channel)).toHaveBeenCalledWith('studyhub-library-desks-db-v1');
+
+    let resolveRpc!: (value: { data: Array<{ acquired: boolean; desk_index: number }>; error: null }) => void;
+    vi.mocked(supabase!.rpc).mockImplementationOnce(
+      () =>
+        new Promise((resolve) => {
+          resolveRpc = resolve;
+        }) as unknown as ReturnType<NonNullable<typeof supabase>['rpc']>
+    );
+
+    mocks.sendSpy.mockClear();
+    const occupyPromise = client.occupyDesk({
+      userId: 'self-user',
+      displayName: 'Self Student',
+      avatarColor: '#10b981',
+      deskIndex: 4,
+      studyMode: 'book',
+      subject: 'Physics',
+      topic: 'Kinematics',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: true,
+      shareStudyTimer: true,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: true,
+      isPaused: false,
+      accumulatedMs: 5_000,
+      lastResumeAt: Date.now(),
+      joinedAt: Date.now(),
+      lastHeartbeat: Date.now(),
+    });
+
+    // Before RPC resolves, peers already receive the seated desk_state broadcast
+    expect(client.hasActiveReservation()).toBe(true);
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'broadcast',
+        event: 'desk_state',
+        payload: expect.objectContaining({
+          userId: 'self-user',
+          deskIndex: 4,
+        }),
+      })
+    );
+
+    mocks.sendSpy.mockClear();
+    resolveRpc({ data: [{ acquired: false, desk_index: 4 }], error: null });
+    const res = await occupyPromise;
+
+    expect(res.acquired).toBe(false);
+    expect(client.hasActiveReservation()).toBe(false);
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'broadcast',
+        event: 'desk_state',
+        payload: expect.objectContaining({
+          userId: 'self-user',
+          deskIndex: null,
+        }),
+      })
+    );
+
+    off();
   });
 });

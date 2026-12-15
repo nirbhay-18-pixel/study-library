@@ -2197,6 +2197,16 @@ function RemotePlayerCharacter({
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const remoteMovingRef = useRef(avatar.isMoving);
+  const initialTransform = useMemo(
+    () => ({
+      position: [avatar.x, 0, avatar.z] as [number, number, number],
+      rotation: [0, avatar.rotationY, 0] as [number, number, number],
+    }),
+    // Only seed the mount-time group transform so subsequent R3F renders never
+    // overwrite smooth per-frame interpolation with React props.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+    []
+  );
   const targetRef = useRef({
     x: avatar.x,
     z: avatar.z,
@@ -2212,12 +2222,9 @@ function RemotePlayerCharacter({
 
   useLayoutEffect(() => {
     if (!groupRef.current) return;
-    groupRef.current.position.set(avatar.x, 0, avatar.z);
-    groupRef.current.rotation.y = avatar.rotationY;
-    // Initialize position/orientation once on mount so subsequent R3F re-renders never
-    // teleport the group and override smooth per-frame interpolation.
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, []);
+    groupRef.current.position.set(initialTransform.position[0], 0, initialTransform.position[2]);
+    groupRef.current.rotation.y = initialTransform.rotation[1];
+  }, [initialTransform]);
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
@@ -2244,7 +2251,7 @@ function RemotePlayerCharacter({
   });
 
   return (
-    <group ref={groupRef}>
+    <group ref={groupRef} position={initialTransform.position} rotation={initialTransform.rotation}>
       <StudentCharacter
         color={avatar.avatarColor}
         appearance={avatar.avatarAppearance}
@@ -3289,8 +3296,6 @@ export default function Library3D({
     (x: number, z: number, rotationY: number, isMoving: boolean, force = false) => {
       if (!isRealtimeEligible || !user || !presenceRef.current) return;
       const shareLive = Boolean(profile?.shareLiveStatus);
-      // Do not broadcast a seated desk until the authoritative reservation RPC confirms.
-      const broadcastDeskIndex = isReservingDesk ? null : selectedDesk;
       presenceRef.current.publishAvatarState(
         {
           userId: user.id,
@@ -3301,7 +3306,7 @@ export default function Library3D({
           z,
           rotationY,
           isMoving,
-          deskIndex: broadcastDeskIndex,
+          deskIndex: selectedDesk,
           studyMode: deskStudyMode,
           isStudying: shareLive && currentSession?.status === 'active',
           isPaused: shareLive && currentSession?.status === 'paused',
@@ -3316,7 +3321,6 @@ export default function Library3D({
       publicAvatarColor,
       publicAppearance,
       selectedDesk,
-      isReservingDesk,
       deskStudyMode,
       profile?.shareLiveStatus,
       currentSession?.status,
