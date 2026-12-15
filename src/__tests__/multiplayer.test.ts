@@ -1,0 +1,603 @@
+import { describe, expect, it, vi, beforeEach } from 'vitest';
+
+const mocks = vi.hoisted(() => {
+  const desks = new Map<number, Record<string, unknown>>();
+  let presenceStateObj: Record<string, Array<Record<string, unknown>>> = {};
+  const handlers: Record<string, Array<(payload?: unknown) => void>> = {};
+  const trackSpy = vi.fn(async () => 'ok');
+  const untrackSpy = vi.fn(async () => 'ok');
+  const sendSpy = vi.fn(async () => 'ok');
+  const removeChannelSpy = vi.fn(async () => 'ok');
+
+  const channelMock = {
+    on: vi.fn((type: string, filter: { event?: string }, cb: (p?: unknown) => void) => {
+      const key = `${type}:${filter?.event ?? '*'}`;
+      handlers[key] = handlers[key] ?? [];
+      handlers[key].push(cb);
+      return channelMock;
+    }),
+    subscribe: vi.fn((cb: (status: string) => void) => {
+      cb('SUBSCRIBED');
+      return channelMock;
+    }),
+    presenceState: vi.fn(() => presenceStateObj),
+    track: trackSpy,
+    untrack: untrackSpy,
+    send: sendSpy,
+  };
+
+  return {
+    desks,
+    getPresenceState: () => presenceStateObj,
+    setPresenceState: (next: Record<string, Array<Record<string, unknown>>>) => {
+      presenceStateObj = next;
+    },
+    emit: (key: string, payload?: unknown) => {
+      for (const fn of handlers[key] ?? []) fn(payload);
+    },
+    clearHandlers: () => {
+      for (const k of Object.keys(handlers)) delete handlers[k];
+    },
+    channelMock,
+    trackSpy,
+    untrackSpy,
+    sendSpy,
+    removeChannelSpy,
+  };
+});
+
+vi.mock('../lib/supabase', () => ({
+  isSupabaseConfigured: true,
+  supabase: {
+    channel: vi.fn(() => mocks.channelMock),
+    removeChannel: mocks.removeChannelSpy,
+    from: vi.fn(() => ({
+      select: vi.fn(() => ({
+        gt: vi.fn(async () => ({
+          data: Array.from(mocks.desks.values()),
+          error: null,
+        })),
+      })),
+    })),
+    rpc: vi.fn(async (name: string, params: Record<string, unknown>) => {
+      if (name === 'reserve_library_desk') {
+        const idx = Number(params.p_desk_index);
+        const uid = String(params.p_expected_user_id);
+        const existing = mocks.desks.get(idx);
+        if (existing && existing.user_id !== uid) {
+          return { data: [{ acquired: false, desk_index: idx }], error: null };
+        }
+        for (const [k, row] of mocks.desks.entries()) {
+          if (row.user_id === uid) mocks.desks.delete(k);
+        }
+        mocks.desks.set(idx, {
+          desk_index: idx,
+          user_id: uid,
+          display_name: 'Student',
+          avatar_color: '#10b981',
+          study_mode: params.p_study_mode ?? 'book',
+          subject: params.p_subject ?? '',
+          topic: params.p_topic ?? '',
+          class_name: '',
+          academic_year: '',
+          institution_name: '',
+          course_name: '',
+          profile_bio: '',
+          share_display_name: true,
+          share_profile_details: false,
+          share_live_status: false,
+          share_study_timer: false,
+          share_study_stats: false,
+          share_weekly_stats: false,
+          share_monthly_stats: false,
+          share_subject_breakdown: false,
+          share_topic_breakdown: false,
+          is_studying: Boolean(params.p_is_studying),
+          is_paused: Boolean(params.p_is_paused),
+          accumulated_ms: Number(params.p_accumulated_ms ?? 0),
+          last_resume_at: params.p_last_resume_at ?? null,
+          joined_at: new Date().toISOString(),
+          expires_at: new Date(Date.now() + 45_000).toISOString(),
+          updated_at: new Date().toISOString(),
+        });
+        return { data: [{ acquired: true, desk_index: idx }], error: null };
+      }
+      if (name === 'renew_library_desk') {
+        const idx = Number(params.p_desk_index);
+        const uid = String(params.p_expected_user_id);
+        const existing = mocks.desks.get(idx);
+        if (!existing || existing.user_id !== uid) return { data: false, error: null };
+        existing.study_mode = params.p_study_mode ?? existing.study_mode;
+        existing.subject = params.p_subject ?? existing.subject;
+        existing.topic = params.p_topic ?? existing.topic;
+        existing.is_studying = params.p_is_studying ?? existing.is_studying;
+        existing.is_paused = params.p_is_paused ?? existing.is_paused;
+        existing.accumulated_ms = params.p_accumulated_ms ?? existing.accumulated_ms;
+        existing.last_resume_at =
+          params.p_last_resume_at !== undefined ? params.p_last_resume_at : existing.last_resume_at;
+        existing.expires_at = new Date(Date.now() + 45_000).toISOString();
+        existing.updated_at = new Date().toISOString();
+        return { data: true, error: null };
+      }
+      if (name === 'release_library_desk') {
+        const uid = String(params.p_expected_user_id);
+        for (const [k, row] of mocks.desks.entries()) {
+          if (row.user_id === uid) mocks.desks.delete(k);
+        }
+        return { data: null, error: null };
+      }
+      return { data: null, error: null };
+    }),
+  },
+}));
+
+import {
+  LibraryPresenceClient,
+  computeOccupantDuration,
+  type LibraryOccupant,
+  type RemoteAvatarState,
+} from '../services/libraryPresence';
+
+describe('Multiplayer LibraryPresenceClient', () => {
+  beforeEach(() => {
+    mocks.desks.clear();
+    mocks.setPresenceState({});
+    mocks.clearHandlers();
+    mocks.trackSpy.mockClear();
+    mocks.untrackSpy.mockClear();
+    mocks.sendSpy.mockClear();
+    mocks.removeChannelSpy.mockClear();
+  });
+
+  it('prevents two independent users from reserving the same desk simultaneously', async () => {
+    const clientA = new LibraryPresenceClient();
+    const clientB = new LibraryPresenceClient();
+    let occA: LibraryOccupant[] = [];
+    let occB: LibraryOccupant[] = [];
+
+    const offA = clientA.connect('user-a', (o) => { occA = o; });
+    const offB = clientB.connect('user-b', (o) => { occB = o; });
+
+    const basePayload = (userId: string) => ({
+      userId,
+      displayName: userId,
+      avatarColor: '#10b981',
+      deskIndex: 0,
+      studyMode: 'lecture' as const,
+      subject: '',
+      topic: '',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: false,
+      shareStudyTimer: false,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 0,
+      lastResumeAt: null,
+      joinedAt: Date.now(),
+      lastHeartbeat: Date.now(),
+    });
+
+    const [resA, resB] = await Promise.all([
+      clientA.occupyDesk(basePayload('user-a')),
+      clientB.occupyDesk(basePayload('user-b')),
+    ]);
+
+    expect(resA.acquired).toBe(true);
+    expect(resB.acquired).toBe(false);
+    expect(occA.find((o) => o.deskIndex === 0)?.studyMode).toBe('lecture');
+    expect(occB.find((o) => o.deskIndex === 0)?.userId).toBe('user-a');
+
+    offA();
+    offB();
+  });
+
+  it('throttles movement broadcasts, handles remote presence leave/disconnect, and cleans up', async () => {
+    vi.useFakeTimers();
+    const clientA = new LibraryPresenceClient();
+    let avatarsA: RemoteAvatarState[] = [];
+    const statuses: string[] = [];
+
+    const offA = clientA.connect(
+      'user-a',
+      () => undefined,
+      (s) => statuses.push(s),
+      undefined,
+      (avatars) => { avatarsA = avatars; }
+    );
+
+    expect(statuses).toContain('connected');
+
+    // Broadcast movement: first call sends, immediate second within 100ms is throttled
+    clientA.publishAvatarState({
+      userId: 'user-a',
+      displayName: 'User A',
+      avatarColor: '#10b981',
+      x: 0.5,
+      z: 1.0,
+      rotationY: 0.4,
+      isMoving: true,
+      deskIndex: null,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    expect(mocks.sendSpy).toHaveBeenCalledTimes(1);
+
+    clientA.publishAvatarState({
+      userId: 'user-a',
+      displayName: 'User A',
+      avatarColor: '#10b981',
+      x: 0.6,
+      z: 1.1,
+      rotationY: 0.4,
+      isMoving: true,
+      deskIndex: null,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    expect(mocks.sendSpy).toHaveBeenCalledTimes(1);
+
+    // Receive broadcast from User B
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'user-b',
+        displayName: 'User B',
+        avatarColor: '#3b82f6',
+        x: -1.5,
+        z: 2.0,
+        rotationY: 1.2,
+        isMoving: true,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: Date.now(),
+      },
+    });
+    expect(avatarsA).toHaveLength(1);
+    expect(avatarsA[0].userId).toBe('user-b');
+
+    // Presence leave removes User B immediately
+    mocks.emit('presence:leave', { leftPresences: [{ userId: 'user-b' }] });
+    expect(avatarsA).toHaveLength(0);
+
+    // Stale presence expires after 20s if missed leave event
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'user-c',
+        displayName: 'User C',
+        avatarColor: '#f59e0b',
+        x: 0,
+        z: 0,
+        rotationY: 0,
+        isMoving: false,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: Date.now(),
+      },
+    });
+    expect(avatarsA).toHaveLength(1);
+    vi.advanceTimersByTime(26_000);
+    expect(avatarsA).toHaveLength(0);
+
+    // Disconnect cleans up presence & channel
+    offA();
+    expect(mocks.untrackSpy).toHaveBeenCalled();
+    expect(mocks.removeChannelSpy).toHaveBeenCalled();
+
+    vi.useRealTimers();
+  });
+
+  it('shares the same logical room across mobile and laptop, supports porch coords, and restores lease on resume', async () => {
+    const mobileClient = new LibraryPresenceClient();
+    const laptopClient = new LibraryPresenceClient();
+    let mobileAvatars: RemoteAvatarState[] = [];
+    let laptopAvatars: RemoteAvatarState[] = [];
+
+    const offMobile = mobileClient.connect(
+      'mobile-user',
+      () => undefined,
+      undefined,
+      undefined,
+      (avatars) => {
+        mobileAvatars = avatars;
+      }
+    );
+    const offLaptop = laptopClient.connect(
+      'laptop-user',
+      () => undefined,
+      undefined,
+      undefined,
+      (avatars) => {
+        laptopAvatars = avatars;
+      }
+    );
+
+    const res = await mobileClient.occupyDesk({
+      userId: 'mobile-user',
+      displayName: 'Phone Student',
+      avatarColor: '#10b981',
+      deskIndex: 2,
+      studyMode: 'lecture',
+      subject: 'Physics',
+      topic: 'Optics',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: true,
+      shareStudyTimer: false,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: true,
+      isPaused: false,
+      accumulatedMs: 0,
+      lastResumeAt: null,
+      joinedAt: Date.now(),
+      lastHeartbeat: Date.now(),
+    });
+    expect(res.acquired).toBe(true);
+
+    // Entrance porch coordinate (-6.2) is preserved across shared broadcast updates
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'mobile-user',
+        displayName: 'Phone Student',
+        avatarColor: '#10b981',
+        x: 0.1,
+        z: -6.2,
+        rotationY: 0,
+        isMoving: true,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: Date.now(),
+      },
+    });
+    expect(laptopAvatars).toHaveLength(1);
+    expect(laptopAvatars[0].z).toBeCloseTo(-6.2, 4);
+    expect(mobileAvatars).toHaveLength(0);
+
+    mocks.trackSpy.mockClear();
+    await mobileClient.refreshAfterResume();
+    expect(mocks.desks.get(2)?.study_mode).toBe('lecture');
+
+    // Simulate expired lease during prolonged tab backgrounding: client should
+    // transparently reacquire the same desk without reporting lease loss.
+    let leaseLostCount = 0;
+    const clientWithLeaseCheck = new LibraryPresenceClient();
+    const offLeaseCheck = clientWithLeaseCheck.connect(
+      'tab-resume-user',
+      () => undefined,
+      undefined,
+      () => { leaseLostCount += 1; }
+    );
+    const acquired = await clientWithLeaseCheck.occupyDesk({
+      userId: 'tab-resume-user',
+      displayName: 'Tab Resume User',
+      avatarColor: '#10b981',
+      deskIndex: 4,
+      studyMode: 'lecture',
+      subject: '',
+      topic: '',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: false,
+      shareStudyTimer: false,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 0,
+      lastResumeAt: null,
+      joinedAt: Date.now(),
+      lastHeartbeat: Date.now(),
+    });
+    expect(acquired.acquired).toBe(true);
+    expect(clientWithLeaseCheck.hasActiveReservation()).toBe(true);
+
+    // Expire desk on server while client was away in another tab
+    mocks.desks.delete(4);
+    await clientWithLeaseCheck.refreshAfterResume();
+    expect(leaseLostCount).toBe(0);
+    expect(clientWithLeaseCheck.hasActiveReservation()).toBe(true);
+    expect(mocks.desks.get(4)?.user_id).toBe('tab-resume-user');
+    expect(mocks.desks.get(4)?.study_mode).toBe('lecture');
+
+    offLeaseCheck();
+    offMobile();
+    offLaptop();
+  });
+
+  it('computes live ticking occupant timer even when live status is private', () => {
+    const now = 1_700_000_060_000;
+    const baseOccupant: LibraryOccupant = {
+      userId: 'timer-user',
+      displayName: 'Timer Student',
+      avatarColor: '#10b981',
+      deskIndex: 0,
+      studyMode: 'book',
+      subject: '',
+      topic: '',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: false,
+      shareStudyTimer: true,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 120_000,
+      lastResumeAt: now - 45_000,
+      joinedAt: now - 120_000,
+      lastHeartbeat: now,
+    };
+
+    // Active timer with private status still advances live via lastResumeAt
+    expect(computeOccupantDuration(baseOccupant, now)).toBe(165_000);
+    // Paused / idle timer (lastResumeAt === null) stays at accumulatedMs
+    expect(computeOccupantDuration({ ...baseOccupant, lastResumeAt: null }, now)).toBe(120_000);
+    // Hidden timer returns 0 when accumulatedMs is 0 and lastResumeAt is null
+    expect(
+      computeOccupantDuration(
+        { ...baseOccupant, shareStudyTimer: false, accumulatedMs: 0, lastResumeAt: null },
+        now
+      )
+    ).toBe(0);
+  });
+
+  it('hydrates existing seat on reconnect and never drops timer updates queued during lease renewal', async () => {
+    const now = 1_700_000_000_000;
+    mocks.desks.set(1, {
+      desk_index: 1,
+      user_id: 'rejoin-user',
+      display_name: 'Rejoin Student',
+      avatar_color: '#10b981',
+      study_mode: 'book',
+      subject: '',
+      topic: '',
+      class_name: '',
+      academic_year: '',
+      institution_name: '',
+      course_name: '',
+      profile_bio: '',
+      share_display_name: true,
+      share_profile_details: false,
+      share_live_status: false,
+      share_study_timer: true,
+      share_study_stats: false,
+      share_weekly_stats: false,
+      share_monthly_stats: false,
+      share_subject_breakdown: false,
+      share_topic_breakdown: false,
+      is_studying: false,
+      is_paused: false,
+      accumulated_ms: 0,
+      last_resume_at: null,
+      joined_at: new Date(now - 10_000).toISOString(),
+      expires_at: new Date(now + 45_000).toISOString(),
+      updated_at: new Date(now - 5_000).toISOString(),
+    });
+
+    const client = new LibraryPresenceClient();
+    const off = client.connect('rejoin-user', () => undefined);
+    await client.fetchActiveDesks();
+
+    expect(client.hasActiveReservation()).toBe(true);
+
+    // Trigger a renewal AND queue a timer start update concurrently while renewal is in flight
+    const resumePromise = client.refreshAfterResume();
+    const startSyncPromise = client.syncCurrentSessionState({
+      studyMode: 'lecture',
+      subject: 'Physics',
+      topic: 'Optics',
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 60_000,
+      lastResumeAt: now,
+    });
+
+    const [, synced] = await Promise.all([resumePromise, startSyncPromise]);
+    expect(synced).toBe(true);
+    expect(mocks.desks.get(1)?.study_mode).toBe('lecture');
+    expect(mocks.desks.get(1)?.accumulated_ms).toBe(60_000);
+    expect(mocks.desks.get(1)?.last_resume_at).toBe(now);
+
+    off();
+  });
+
+  it('keeps remote timer advancing smoothly even when remote clock is ahead of viewer clock', async () => {
+    vi.useFakeTimers();
+    const baseNow = 1_700_000_000_000;
+    vi.setSystemTime(baseNow);
+
+    // Remote clock is 2 minutes ahead of viewer clock
+    mocks.desks.set(3, {
+      desk_index: 3,
+      user_id: 'remote-fast-clock',
+      display_name: 'Fast Clock Student',
+      avatar_color: '#3b82f6',
+      study_mode: 'book',
+      subject: '',
+      topic: '',
+      class_name: '',
+      academic_year: '',
+      institution_name: '',
+      course_name: '',
+      profile_bio: '',
+      share_display_name: true,
+      share_profile_details: false,
+      share_live_status: false,
+      share_study_timer: true,
+      share_study_stats: false,
+      share_weekly_stats: false,
+      share_monthly_stats: false,
+      share_subject_breakdown: false,
+      share_topic_breakdown: false,
+      is_studying: false,
+      is_paused: false,
+      accumulated_ms: 30_000,
+      last_resume_at: baseNow + 120_000,
+      joined_at: new Date(baseNow).toISOString(),
+      expires_at: new Date(baseNow + 180_000).toISOString(),
+      updated_at: new Date(baseNow).toISOString(),
+    });
+
+    const viewer = new LibraryPresenceClient();
+    let latestOccupants: LibraryOccupant[] = [];
+    const off = viewer.connect('viewer-user', (occ) => {
+      latestOccupants = occ;
+    });
+
+    await viewer.fetchActiveDesks();
+    const occ1 = latestOccupants.find((o) => o.userId === 'remote-fast-clock');
+    expect(occ1).toBeDefined();
+    expect(computeOccupantDuration(occ1!, baseNow)).toBe(30_000);
+
+    // 15 seconds pass on viewer's clock: remote timer must advance by 15s (to 45s) instead of freezing at 30s
+    vi.setSystemTime(baseNow + 15_000);
+    await viewer.fetchActiveDesks();
+    const occ2 = latestOccupants.find((o) => o.userId === 'remote-fast-clock');
+    expect(computeOccupantDuration(occ2!, baseNow + 15_000)).toBe(45_000);
+
+    off();
+    vi.useRealTimers();
+  });
+});
