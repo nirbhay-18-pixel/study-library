@@ -217,8 +217,12 @@ describe('Multiplayer LibraryPresenceClient', () => {
     );
 
     expect(statuses).toContain('connected');
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'broadcast', event: 'room_sync_request' })
+    );
+    mocks.sendSpy.mockClear();
 
-    // Broadcast movement: first call sends, immediate second within 100ms is throttled
+    // Broadcast movement: first call sends, immediate second within 50ms is throttled
     clientA.publishAvatarState({
       userId: 'user-a',
       displayName: 'User A',
@@ -596,6 +600,187 @@ describe('Multiplayer LibraryPresenceClient', () => {
     await viewer.fetchActiveDesks();
     const occ2 = latestOccupants.find((o) => o.userId === 'remote-fast-clock');
     expect(computeOccupantDuration(occ2!, baseNow + 15_000)).toBe(45_000);
+
+    off();
+    vi.useRealTimers();
+  });
+
+  it('applies instant desk_state broadcasts with clock-skew-free timers and immediately frees seats when walking', async () => {
+    vi.useFakeTimers();
+    const baseNow = 1_700_000_000_000;
+    vi.setSystemTime(baseNow);
+
+    const viewer = new LibraryPresenceClient();
+    let occupants: LibraryOccupant[] = [];
+    let avatars: RemoteAvatarState[] = [];
+    const off = viewer.connect(
+      'viewer-user',
+      (occ) => {
+        occupants = occ;
+      },
+      undefined,
+      undefined,
+      (av) => {
+        avatars = av;
+      }
+    );
+
+    // Peer sits at Desk 2 via instant broadcast with 1-hour skewed clock and 2m05s elapsed
+    mocks.emit('broadcast:desk_state', {
+      payload: {
+        userId: 'peer-user',
+        deskIndex: 2,
+        displayName: 'Peer Student',
+        avatarColor: '#10b981',
+        studyMode: 'lecture',
+        subject: 'Chemistry',
+        topic: 'Bonding',
+        shareDisplayName: true,
+        shareProfileDetails: false,
+        shareLiveStatus: false,
+        shareStudyTimer: true,
+        accumulatedMs: 60_000,
+        elapsedMs: 125_000,
+        isRunningTimer: true,
+        sentAt: baseNow + 3_600_000,
+        seq: 1,
+      },
+    });
+
+    const seatedPeer = occupants.find((o) => o.userId === 'peer-user');
+    expect(seatedPeer?.deskIndex).toBe(2);
+    expect(seatedPeer?.studyMode).toBe('lecture');
+    expect(computeOccupantDuration(seatedPeer!, baseNow)).toBe(125_000);
+
+    vi.setSystemTime(baseNow + 5_000);
+    expect(computeOccupantDuration(seatedPeer!, baseNow + 5_000)).toBe(130_000);
+
+    // Even if a stale DB row exists for peer-user at Desk 2, an active walking avatar_move
+    // (or desk_state null) immediately removes them from the chair so they are never stuck sitting.
+    mocks.desks.set(2, {
+      desk_index: 2,
+      user_id: 'peer-user',
+      display_name: 'Peer Student',
+      avatar_color: '#10b981',
+      study_mode: 'lecture',
+      subject: '',
+      topic: '',
+      class_name: '',
+      academic_year: '',
+      institution_name: '',
+      course_name: '',
+      profile_bio: '',
+      share_display_name: true,
+      share_profile_details: false,
+      share_live_status: false,
+      share_study_timer: true,
+      share_study_stats: false,
+      share_weekly_stats: false,
+      share_monthly_stats: false,
+      share_subject_breakdown: false,
+      share_topic_breakdown: false,
+      is_studying: false,
+      is_paused: false,
+      accumulated_ms: 60_000,
+      last_resume_at: null,
+      joined_at: new Date(baseNow).toISOString(),
+      expires_at: new Date(baseNow + 120_000).toISOString(),
+      updated_at: new Date(baseNow).toISOString(),
+    });
+    await viewer.fetchActiveDesks();
+
+    // Peer stands up and starts walking (sender clock 30s behind receiver)
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'peer-user',
+        displayName: 'Peer Student',
+        avatarColor: '#10b981',
+        x: 1.2,
+        z: 0.4,
+        rotationY: 0.5,
+        isMoving: true,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: baseNow + 3_600_000 + 10_000,
+      },
+    });
+
+    expect(occupants.find((o) => o.userId === 'peer-user')).toBeUndefined();
+    expect(avatars.find((a) => a.userId === 'peer-user')?.isMoving).toBe(true);
+    expect(avatars.find((a) => a.userId === 'peer-user')?.deskIndex).toBeNull();
+
+    // Even a subsequent stale DB refresh keeps the walking player out of the chair
+    await viewer.fetchActiveDesks();
+    expect(occupants.find((o) => o.userId === 'peer-user')).toBeUndefined();
+
+    // Walking avatar with sender ts 30s in the past must not be falsely evicted as stale right after arrival
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'slow-clock-walker',
+        displayName: 'Slow Clock Walker',
+        avatarColor: '#8b5cf6',
+        x: -1.0,
+        z: 1.0,
+        rotationY: 0,
+        isMoving: true,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: baseNow - 30_000,
+      },
+    });
+    vi.advanceTimersByTime(6_000);
+    expect(avatars.find((a) => a.userId === 'slow-clock-walker')).toBeDefined();
+
+    // Replying to room_sync_request immediately broadcasts standing/seated snapshot to new arrivals
+    await viewer.occupyDesk({
+      userId: 'viewer-user',
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      deskIndex: 5,
+      studyMode: 'book',
+      subject: '',
+      topic: '',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: false,
+      shareStudyTimer: true,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 12_000,
+      lastResumeAt: baseNow + 1_000,
+      joinedAt: baseNow,
+      lastHeartbeat: baseNow,
+    });
+    mocks.sendSpy.mockClear();
+    mocks.emit('broadcast:room_sync_request', {
+      payload: { requesterId: 'new-joiner', ts: baseNow + 7_000 },
+    });
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'broadcast',
+        event: 'desk_state',
+        payload: expect.objectContaining({
+          userId: 'viewer-user',
+          deskIndex: 5,
+          shareStudyTimer: true,
+          isRunningTimer: true,
+        }),
+      })
+    );
 
     off();
     vi.useRealTimers();

@@ -3,6 +3,7 @@ import {
   memo,
   useCallback,
   useEffect,
+  useLayoutEffect,
   useMemo,
   useRef,
   useState,
@@ -2196,28 +2197,54 @@ function RemotePlayerCharacter({
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const remoteMovingRef = useRef(avatar.isMoving);
-  const targetRef = useRef({ x: avatar.x, z: avatar.z, rotY: avatar.rotationY });
-  targetRef.current = { x: avatar.x, z: avatar.z, rotY: avatar.rotationY };
+  const targetRef = useRef({
+    x: avatar.x,
+    z: avatar.z,
+    rotY: avatar.rotationY,
+    isMoving: avatar.isMoving,
+  });
+  targetRef.current = {
+    x: avatar.x,
+    z: avatar.z,
+    rotY: avatar.rotationY,
+    isMoving: avatar.isMoving,
+  };
+
+  useLayoutEffect(() => {
+    if (!groupRef.current) return;
+    groupRef.current.position.set(avatar.x, 0, avatar.z);
+    groupRef.current.rotation.y = avatar.rotationY;
+    // Initialize position/orientation once on mount so subsequent R3F re-renders never
+    // teleport the group and override smooth per-frame interpolation.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
-    const alpha = 1 - Math.exp(-10 * Math.min(delta, 0.05));
+    const alpha = 1 - Math.exp(-16 * Math.min(delta, 0.05));
     const cur = groupRef.current.position;
     const dx = targetRef.current.x - cur.x;
     const dz = targetRef.current.z - cur.z;
-    cur.x += dx * alpha;
-    cur.z += dz * alpha;
+    const dist = Math.hypot(dx, dz);
+
+    if (dist > 4) {
+      cur.x = targetRef.current.x;
+      cur.z = targetRef.current.z;
+    } else {
+      cur.x += dx * alpha;
+      cur.z += dz * alpha;
+    }
 
     const rotDiff = Math.atan2(
       Math.sin(targetRef.current.rotY - groupRef.current.rotation.y),
       Math.cos(targetRef.current.rotY - groupRef.current.rotation.y)
     );
     groupRef.current.rotation.y += rotDiff * alpha;
-    remoteMovingRef.current = avatar.isMoving || Math.hypot(dx, dz) > 0.03;
+    remoteMovingRef.current = targetRef.current.isMoving || dist > 0.025;
   });
 
   return (
-    <group ref={groupRef} position={[avatar.x, 0, avatar.z]} rotation={[0, avatar.rotationY, 0]}>
+    <group ref={groupRef}>
       <StudentCharacter
         color={avatar.avatarColor}
         appearance={avatar.avatarAppearance}
@@ -3262,6 +3289,8 @@ export default function Library3D({
     (x: number, z: number, rotationY: number, isMoving: boolean, force = false) => {
       if (!isRealtimeEligible || !user || !presenceRef.current) return;
       const shareLive = Boolean(profile?.shareLiveStatus);
+      // Do not broadcast a seated desk until the authoritative reservation RPC confirms.
+      const broadcastDeskIndex = isReservingDesk ? null : selectedDesk;
       presenceRef.current.publishAvatarState(
         {
           userId: user.id,
@@ -3272,7 +3301,7 @@ export default function Library3D({
           z,
           rotationY,
           isMoving,
-          deskIndex: selectedDesk,
+          deskIndex: broadcastDeskIndex,
           studyMode: deskStudyMode,
           isStudying: shareLive && currentSession?.status === 'active',
           isPaused: shareLive && currentSession?.status === 'paused',
@@ -3287,6 +3316,7 @@ export default function Library3D({
       publicAvatarColor,
       publicAppearance,
       selectedDesk,
+      isReservingDesk,
       deskStudyMode,
       profile?.shareLiveStatus,
       currentSession?.status,
@@ -3317,9 +3347,26 @@ export default function Library3D({
     }
     const payload = buildDeskPayload(selectedDesk);
     void presenceRef.current.syncCurrentSessionState({
+      displayName: payload.displayName,
+      avatarColor: payload.avatarColor,
+      avatarAppearance: payload.avatarAppearance,
       studyMode: payload.studyMode,
       subject: payload.subject,
       topic: payload.topic,
+      className: payload.className,
+      academicYear: payload.academicYear,
+      institutionName: payload.institutionName,
+      courseName: payload.courseName,
+      profileBio: payload.profileBio,
+      shareDisplayName: payload.shareDisplayName,
+      shareProfileDetails: payload.shareProfileDetails,
+      shareLiveStatus: payload.shareLiveStatus,
+      shareStudyTimer: payload.shareStudyTimer,
+      shareStudyStats: payload.shareStudyStats,
+      shareWeeklyStats: payload.shareWeeklyStats,
+      shareMonthlyStats: payload.shareMonthlyStats,
+      shareSubjectBreakdown: payload.shareSubjectBreakdown,
+      shareTopicBreakdown: payload.shareTopicBreakdown,
       isStudying: payload.isStudying,
       isPaused: payload.isPaused,
       accumulatedMs: payload.accumulatedMs,
@@ -3332,6 +3379,7 @@ export default function Library3D({
     syncStatus,
     profile?.displayName,
     profile?.avatarColor,
+    profile?.avatarAppearance,
     profile?.shareDisplayName,
     profile?.shareSubjectTopic,
     profile?.shareLiveStatus,
@@ -3619,9 +3667,26 @@ export default function Library3D({
               latestPayload.shareStudyTimer !== initialPayload.shareStudyTimer;
             if (changedWhileReserving) {
               void client.syncCurrentSessionState({
+                displayName: latestPayload.displayName,
+                avatarColor: latestPayload.avatarColor,
+                avatarAppearance: latestPayload.avatarAppearance,
                 studyMode: latestPayload.studyMode,
                 subject: latestPayload.subject,
                 topic: latestPayload.topic,
+                className: latestPayload.className,
+                academicYear: latestPayload.academicYear,
+                institutionName: latestPayload.institutionName,
+                courseName: latestPayload.courseName,
+                profileBio: latestPayload.profileBio,
+                shareDisplayName: latestPayload.shareDisplayName,
+                shareProfileDetails: latestPayload.shareProfileDetails,
+                shareLiveStatus: latestPayload.shareLiveStatus,
+                shareStudyTimer: latestPayload.shareStudyTimer,
+                shareStudyStats: latestPayload.shareStudyStats,
+                shareWeeklyStats: latestPayload.shareWeeklyStats,
+                shareMonthlyStats: latestPayload.shareMonthlyStats,
+                shareSubjectBreakdown: latestPayload.shareSubjectBreakdown,
+                shareTopicBreakdown: latestPayload.shareTopicBreakdown,
                 isStudying: latestPayload.isStudying,
                 isPaused: latestPayload.isPaused,
                 accumulatedMs: latestPayload.accumulatedMs,
@@ -3719,6 +3784,27 @@ export default function Library3D({
         const [sx, sy, sz] = findSafeStandPosition(desk, roomDeskPositions, roomBounds);
         playerPositionRef.current.set(sx, sy, sz);
       }
+    }
+
+    if (presenceRef.current && user && isRealtimeEligible) {
+      const shareLive = Boolean(profile?.shareLiveStatus);
+      presenceRef.current.publishAvatarState(
+        {
+          userId: user.id,
+          displayName: publicDisplayName,
+          avatarColor: publicAvatarColor,
+          avatarAppearance: publicAppearance,
+          x: playerPositionRef.current.x,
+          z: playerPositionRef.current.z,
+          rotationY: playerRotationRef.current,
+          isMoving: false,
+          deskIndex: null,
+          studyMode: 'book',
+          isStudying: shareLive && currentSession?.status === 'active',
+          isPaused: shareLive && currentSession?.status === 'paused',
+        },
+        true
+      );
     }
 
     if (presenceRef.current && leavingDesk !== null) {

@@ -11,9 +11,12 @@ export const TOTAL_LIBRARY_DESKS = INITIAL_LIBRARY_DESKS;
 export { MAX_LIBRARY_DESKS };
 
 const LEASE_HEARTBEAT_MS = 20_000;
-const OCCUPANCY_REFRESH_MS = 15_000;
+const PRESENCE_KEEPALIVE_MS = 10_000;
+const OCCUPANCY_REFRESH_MS = 10_000;
 const STALE_AVATAR_MS = 20_000;
-const MOVE_THROTTLE_MS = 100;
+const STALE_OVERRIDE_MS = 35_000;
+const SYNC_REPLY_THROTTLE_MS = 400;
+const MOVE_THROTTLE_MS = 50;
 
 export interface LibraryOccupant {
   userId: string;
@@ -245,10 +248,53 @@ function sanitizeColor(value: unknown): string {
   return /^#[0-9a-f]{6}$/i.test(s) ? s : '#10b981';
 }
 
+export interface DeskBroadcastPayload {
+  userId: string;
+  deskIndex: number | null;
+  displayName: string;
+  avatarColor: string;
+  avatarAppearance?: CharacterAppearance;
+  studyMode: StudyMode;
+  subject: string;
+  topic: string;
+  className: string;
+  academicYear: string;
+  institutionName: string;
+  courseName: string;
+  profileBio: string;
+  shareDisplayName: boolean;
+  shareProfileDetails: boolean;
+  shareLiveStatus: boolean;
+  shareStudyTimer: boolean;
+  shareStudyStats: boolean;
+  shareWeeklyStats: boolean;
+  shareMonthlyStats: boolean;
+  shareSubjectBreakdown: boolean;
+  shareTopicBreakdown: boolean;
+  isStudying: boolean;
+  isPaused: boolean;
+  accumulatedMs: number;
+  elapsedMs: number;
+  isRunningTimer: boolean;
+  sentAt: number;
+  seq: number;
+}
+
+export type DeskStateUpdates = Pick<
+  LibraryOccupant,
+  'studyMode' | 'subject' | 'topic' | 'isStudying' | 'isPaused' | 'accumulatedMs' | 'lastResumeAt'
+> &
+  Partial<
+    Omit<
+      LibraryOccupant,
+      'userId' | 'deskIndex' | 'joinedAt' | 'lastHeartbeat' | 'isSelf' | 'isDemo'
+    >
+  >;
+
 function sanitizeAvatarState(
   raw: Record<string, unknown>,
   now: number
-): RemoteAvatarState | null {
+): (RemoteAvatarState & { senderTs: number }) | null {
   const userId = typeof raw.userId === 'string' ? raw.userId : '';
   if (!userId) return null;
   const x = Number(raw.x);
@@ -273,13 +319,110 @@ function sanitizeAvatarState(
     studyMode: sanitizeStudyMode(raw.studyMode),
     isStudying: Boolean(raw.isStudying),
     isPaused: Boolean(raw.isPaused),
-    updatedAt: Number.isFinite(Number(raw.ts)) ? Number(raw.ts) : now,
+    // Always measure avatar freshness on the receiver's local clock so sender/receiver clock skew cannot evict active players.
+    updatedAt: now,
+    senderTs: Number.isFinite(Number(raw.ts)) ? Number(raw.ts) : now,
+  };
+}
+
+function sanitizeDeskBroadcast(
+  raw: Record<string, unknown>,
+  rxNow: number
+): {
+  occupant: LibraryOccupant | null;
+  userId: string;
+  deskIndex: number | null;
+  sentAt: number;
+  seq: number;
+} | null {
+  const userId = typeof raw.userId === 'string' ? raw.userId : '';
+  if (!userId) return null;
+
+  const sentAt = Number.isFinite(Number(raw.sentAt)) ? Number(raw.sentAt) : rxNow;
+  const seq = Number.isFinite(Number(raw.seq)) ? Number(raw.seq) : 0;
+  const deskRaw = raw.deskIndex;
+  if (deskRaw === null || deskRaw === undefined) {
+    return { occupant: null, userId, deskIndex: null, sentAt, seq };
+  }
+
+  const deskIndex = Number(deskRaw);
+  if (!Number.isInteger(deskIndex) || deskIndex < 0 || deskIndex >= MAX_LIBRARY_DESKS) {
+    return null;
+  }
+
+  const shareDisplayName = raw.shareDisplayName !== false;
+  const shareProfileDetails = Boolean(raw.shareProfileDetails);
+  const shareLiveStatus = Boolean(raw.shareLiveStatus);
+  const shareStudyTimer = raw.shareStudyTimer !== false;
+  const shareWeeklyStats = Boolean(raw.shareWeeklyStats ?? raw.shareStudyStats);
+  const shareMonthlyStats = Boolean(raw.shareMonthlyStats ?? raw.shareStudyStats);
+  const shareAnyStats = Boolean(raw.shareStudyStats || shareWeeklyStats || shareMonthlyStats);
+
+  const accumulatedMs = Number.isFinite(Number(raw.accumulatedMs))
+    ? Math.max(0, Number(raw.accumulatedMs))
+    : 0;
+  const elapsedMs = Number.isFinite(Number(raw.elapsedMs))
+    ? Math.max(0, Number(raw.elapsedMs))
+    : accumulatedMs;
+  const isRunningTimer = Boolean(raw.isRunningTimer) && shareStudyTimer;
+
+  // Anchor running timers to receiver clock using elapsedMs at transmission so remote timers match regardless of device clock skew.
+  const baseAccumulatedMs = shareStudyTimer
+    ? isRunningTimer
+      ? accumulatedMs
+      : elapsedMs
+    : 0;
+  const localResumeAt =
+    shareStudyTimer && isRunningTimer
+      ? rxNow - Math.max(0, elapsedMs - accumulatedMs)
+      : null;
+
+  return {
+    userId,
+    deskIndex,
+    sentAt,
+    seq,
+    occupant: {
+      userId,
+      displayName: shareDisplayName ? String(raw.displayName || 'Student').slice(0, 48) : 'Anonymous Student',
+      avatarColor: shareDisplayName ? sanitizeColor(raw.avatarColor) : '#64748b',
+      avatarAppearance: shareDisplayName
+        ? sanitizeCharacterAppearance(raw.avatarAppearance)
+        : { ...DEFAULT_CHARACTER_APPEARANCE },
+      deskIndex,
+      studyMode: sanitizeStudyMode(raw.studyMode),
+      subject: String(raw.subject || '').slice(0, 120),
+      topic: String(raw.topic || '').slice(0, 160),
+      className: shareProfileDetails ? String(raw.className || '').slice(0, 80) : '',
+      academicYear: shareProfileDetails ? String(raw.academicYear || '').slice(0, 40) : '',
+      institutionName: shareProfileDetails ? String(raw.institutionName || '').slice(0, 120) : '',
+      courseName: shareProfileDetails ? String(raw.courseName || '').slice(0, 120) : '',
+      profileBio: shareProfileDetails ? String(raw.profileBio || '').slice(0, 240) : '',
+      shareDisplayName,
+      shareProfileDetails,
+      shareLiveStatus,
+      shareStudyTimer,
+      shareStudyStats: shareAnyStats,
+      shareWeeklyStats,
+      shareMonthlyStats,
+      shareSubjectBreakdown: shareAnyStats && Boolean(raw.shareSubjectBreakdown),
+      shareTopicBreakdown: shareAnyStats && Boolean(raw.shareTopicBreakdown ?? raw.shareSubjectBreakdown),
+      isStudying: shareLiveStatus && Boolean(raw.isStudying),
+      isPaused: shareLiveStatus && Boolean(raw.isPaused),
+      accumulatedMs: baseAccumulatedMs,
+      lastResumeAt: localResumeAt,
+      joinedAt: rxNow,
+      lastHeartbeat: rxNow,
+      isSelf: false,
+      isDemo: false,
+    },
   };
 }
 
 export class LibraryPresenceClient {
   private channel: RealtimeChannel | null = null;
   private heartbeatTimer: number | null = null;
+  private keepaliveTimer: number | null = null;
   private refreshTimer: number | null = null;
   private pruneTimer: number | null = null;
   private currentPayload: Omit<LibraryOccupant, 'isSelf' | 'isDemo'> | null = null;
@@ -291,8 +434,17 @@ export class LibraryPresenceClient {
 
   private isSubscribed = false;
   private lastMoveBroadcastAt = 0;
+  private lastSyncReplyAt = 0;
+  private broadcastSeq = 0;
   private lastPresenceState: Omit<AvatarBroadcastPayload, 'ts'> | null = null;
   private remoteAvatars = new Map<string, RemoteAvatarState>();
+  private remoteAvatarSenderTs = new Map<string, number>();
+  private remotePresenceIds = new Set<string>();
+  private dbOccupants = new Map<string, LibraryOccupant>();
+  private liveDeskOverrides = new Map<
+    string,
+    { occupant: LibraryOccupant | null; sentAt: number; seq: number; receivedAt: number }
+  >();
   private leaseRenewalPromise: Promise<boolean> | null = null;
   private pendingLeaseSync = false;
   private isLeavingDesk = false;
@@ -302,6 +454,171 @@ export class LibraryPresenceClient {
 
   hasActiveReservation(): boolean {
     return this.currentPayload !== null;
+  }
+
+  private isNewerDeskSignal(userId: string, sentAt: number, seq: number): boolean {
+    const existing = this.liveDeskOverrides.get(userId);
+    if (!existing) return true;
+    if (sentAt !== existing.sentAt) return sentAt > existing.sentAt;
+    return seq >= existing.seq;
+  }
+
+  private buildMergedOccupants(now = Date.now()): LibraryOccupant[] {
+    const merged = new Map<string, LibraryOccupant>(this.dbOccupants);
+    const overriddenDesks = new Set<number>();
+
+    for (const [uid, override] of Array.from(this.liveDeskOverrides.entries())) {
+      if (uid === this.activeUserId) {
+        this.liveDeskOverrides.delete(uid);
+        continue;
+      }
+
+      const hasDbRow = this.dbOccupants.has(uid);
+      const isOnlineInPresence = this.remotePresenceIds.has(uid) || this.remoteAvatars.has(uid);
+      const ageMs = now - override.receivedAt;
+
+      if (override.occupant === null) {
+        if (!hasDbRow && ageMs > 4_000) {
+          this.liveDeskOverrides.delete(uid);
+          continue;
+        }
+        if (ageMs > STALE_OVERRIDE_MS && !isOnlineInPresence) {
+          this.liveDeskOverrides.delete(uid);
+          continue;
+        }
+        merged.delete(uid);
+        continue;
+      }
+
+      const dbRow = this.dbOccupants.get(uid);
+      if (!hasDbRow && ageMs > STALE_OVERRIDE_MS && !isOnlineInPresence) {
+        this.liveDeskOverrides.delete(uid);
+        continue;
+      }
+      if (dbRow && dbRow.deskIndex !== override.occupant.deskIndex && ageMs > 15_000) {
+        // Long-expired broadcast override should yield to authoritative DB seat if they differ.
+        this.liveDeskOverrides.delete(uid);
+        continue;
+      }
+
+      overriddenDesks.add(override.occupant.deskIndex);
+      merged.set(uid, override.occupant);
+    }
+
+    // Remove any stale DB-only occupant colliding on a desk just claimed by a live broadcast.
+    for (const [uid, occ] of Array.from(merged.entries())) {
+      if (
+        uid !== this.activeUserId &&
+        !this.liveDeskOverrides.has(uid) &&
+        overriddenDesks.has(occ.deskIndex)
+      ) {
+        merged.delete(uid);
+      }
+    }
+
+    const result = Array.from(merged.values());
+    this.lastOccupants = result;
+    return result;
+  }
+
+  private emitMergedOccupants(): LibraryOccupant[] {
+    const occupants = this.buildMergedOccupants();
+    this.onUpdate?.(occupants);
+    return occupants;
+  }
+
+  private broadcastDeskState(
+    deskIndex: number | null,
+    payloadOverride?: Omit<LibraryOccupant, 'isSelf' | 'isDemo'>
+  ): void {
+    if (!this.channel || !this.isSubscribed || !this.activeUserId) return;
+    const txNow = Date.now();
+    this.broadcastSeq += 1;
+    const seq = this.broadcastSeq;
+
+    if (deskIndex === null || !payloadOverride) {
+      void this.channel.send({
+        type: 'broadcast',
+        event: 'desk_state',
+        payload: {
+          userId: this.activeUserId,
+          deskIndex: null,
+          sentAt: txNow,
+          seq,
+        } satisfies Partial<DeskBroadcastPayload> & { userId: string; deskIndex: null; sentAt: number; seq: number },
+      });
+      return;
+    }
+
+    const shareName = payloadOverride.shareDisplayName;
+    const shareDetails = payloadOverride.shareProfileDetails;
+    const shareLive = payloadOverride.shareLiveStatus;
+    const shareTimer = payloadOverride.shareStudyTimer;
+    const isRunningTimer =
+      shareTimer &&
+      payloadOverride.lastResumeAt !== null &&
+      (payloadOverride.isStudying || !shareLive);
+    const elapsedMs = shareTimer ? computeOccupantDuration(payloadOverride, txNow) : 0;
+
+    const payload: DeskBroadcastPayload = {
+      userId: this.activeUserId,
+      deskIndex,
+      displayName: shareName ? payloadOverride.displayName : 'Anonymous Student',
+      avatarColor: shareName ? payloadOverride.avatarColor : '#64748b',
+      avatarAppearance: shareName
+        ? payloadOverride.avatarAppearance
+        : { ...DEFAULT_CHARACTER_APPEARANCE },
+      studyMode: payloadOverride.studyMode,
+      subject: payloadOverride.subject,
+      topic: payloadOverride.topic,
+      className: shareDetails ? payloadOverride.className : '',
+      academicYear: shareDetails ? payloadOverride.academicYear : '',
+      institutionName: shareDetails ? payloadOverride.institutionName : '',
+      courseName: shareDetails ? payloadOverride.courseName : '',
+      profileBio: shareDetails ? payloadOverride.profileBio : '',
+      shareDisplayName: shareName,
+      shareProfileDetails: shareDetails,
+      shareLiveStatus: shareLive,
+      shareStudyTimer: shareTimer,
+      shareStudyStats: payloadOverride.shareStudyStats,
+      shareWeeklyStats: payloadOverride.shareWeeklyStats,
+      shareMonthlyStats: payloadOverride.shareMonthlyStats,
+      shareSubjectBreakdown: payloadOverride.shareSubjectBreakdown,
+      shareTopicBreakdown: payloadOverride.shareTopicBreakdown,
+      isStudying: shareLive && payloadOverride.isStudying,
+      isPaused: shareLive && payloadOverride.isPaused,
+      accumulatedMs: shareTimer ? payloadOverride.accumulatedMs : 0,
+      elapsedMs,
+      isRunningTimer,
+      sentAt: txNow,
+      seq,
+    };
+
+    void this.channel.send({
+      type: 'broadcast',
+      event: 'desk_state',
+      payload,
+    });
+  }
+
+  private respondToRoomSyncRequest(): void {
+    if (!this.channel || !this.isSubscribed || !this.activeUserId) return;
+    const now = Date.now();
+    if (now - this.lastSyncReplyAt < SYNC_REPLY_THROTTLE_MS) return;
+    this.lastSyncReplyAt = now;
+
+    if (this.currentPayload) {
+      this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
+    }
+    if (this.lastPresenceState) {
+      const presenceSnapshot = { ...this.lastPresenceState, ts: now };
+      void this.channel.track(presenceSnapshot);
+      void this.channel.send({
+        type: 'broadcast',
+        event: 'avatar_move',
+        payload: presenceSnapshot,
+      });
+    }
   }
 
   async fetchActiveDesks(): Promise<LibraryOccupant[]> {
@@ -412,7 +729,8 @@ export class LibraryPresenceClient {
       }
     }
 
-    this.lastOccupants = occupants;
+    this.dbOccupants = new Map(occupants.map((occ) => [occ.userId, occ]));
+    const mergedOccupants = this.buildMergedOccupants(fetchNow);
     const ownRow = occupants.find((occ) => occ.isSelf);
     if (ownRow && !this.currentPayload && !this.isLeavingDesk) {
       // Hydrate local reservation state when returning/reloading into an already-occupied seat
@@ -425,8 +743,8 @@ export class LibraryPresenceClient {
       // renewal/reacquisition rather than treating the seat as lost.
       void this.renewCurrentLease();
     }
-    this.onUpdate?.(occupants);
-    return occupants;
+    this.onUpdate?.(mergedOccupants);
+    return mergedOccupants;
   }
 
   private emitAvatars(): void {
@@ -434,14 +752,27 @@ export class LibraryPresenceClient {
   }
 
   private pruneStaleAvatars(now = Date.now()): void {
-    let changed = false;
+    let avatarsChanged = false;
     for (const [uid, avatar] of this.remoteAvatars.entries()) {
       if (now - avatar.updatedAt > STALE_AVATAR_MS) {
         this.remoteAvatars.delete(uid);
-        changed = true;
+        this.remoteAvatarSenderTs.delete(uid);
+        avatarsChanged = true;
       }
     }
-    if (changed) this.emitAvatars();
+    if (avatarsChanged) this.emitAvatars();
+
+    const prevOverrideCount = this.liveDeskOverrides.size;
+    if (prevOverrideCount > 0) {
+      const prevMerged = this.lastOccupants;
+      const nextMerged = this.buildMergedOccupants(now);
+      if (
+        this.liveDeskOverrides.size !== prevOverrideCount ||
+        nextMerged.length !== prevMerged.length
+      ) {
+        this.onUpdate?.(nextMerged);
+      }
+    }
   }
 
   private syncAvatarsFromPresence(): void {
@@ -449,17 +780,20 @@ export class LibraryPresenceClient {
     const state = this.channel.presenceState<Record<string, unknown>>();
     const now = Date.now();
     const seenIds = new Set<string>();
+    let occupantsChanged = false;
 
     for (const key of Object.keys(state)) {
       const entries = state[key];
       if (!Array.isArray(entries) || entries.length === 0) continue;
       const latest = entries[entries.length - 1];
-      const parsed = sanitizeAvatarState(latest, now);
-      if (!parsed || parsed.userId === this.activeUserId) continue;
+      const parsedWithTs = sanitizeAvatarState(latest, now);
+      if (!parsedWithTs || parsedWithTs.userId === this.activeUserId) continue;
+      const { senderTs, ...parsed } = parsedWithTs;
       seenIds.add(parsed.userId);
       const existing = this.remoteAvatars.get(parsed.userId);
+      const existingSenderTs = this.remoteAvatarSenderTs.get(parsed.userId);
       // Keep fresher broadcast movement coordinates if they arrived more recently than presence sync.
-      if (existing && existing.updatedAt > parsed.updatedAt) {
+      if (existing && existingSenderTs !== undefined && existingSenderTs > senderTs) {
         this.remoteAvatars.set(parsed.userId, {
           ...existing,
           displayName: parsed.displayName,
@@ -469,19 +803,40 @@ export class LibraryPresenceClient {
           studyMode: parsed.studyMode,
           isStudying: parsed.isStudying,
           isPaused: parsed.isPaused,
+          updatedAt: now,
         });
       } else {
+        this.remoteAvatarSenderTs.set(parsed.userId, senderTs);
         this.remoteAvatars.set(parsed.userId, parsed);
+      }
+
+      if (parsed.deskIndex === null && parsed.isMoving) {
+        const override = this.liveDeskOverrides.get(parsed.userId);
+        const shouldClearSeat =
+          (!override || senderTs > override.sentAt) &&
+          (this.dbOccupants.has(parsed.userId) || (override !== undefined && override.occupant !== null));
+        if (shouldClearSeat) {
+          this.liveDeskOverrides.set(parsed.userId, {
+            occupant: null,
+            sentAt: senderTs,
+            seq: 0,
+            receivedAt: now,
+          });
+          occupantsChanged = true;
+        }
       }
     }
 
     for (const uid of Array.from(this.remoteAvatars.keys())) {
       if (!seenIds.has(uid)) {
         this.remoteAvatars.delete(uid);
+        this.remoteAvatarSenderTs.delete(uid);
       }
     }
+    this.remotePresenceIds = seenIds;
 
     this.emitAvatars();
+    if (occupantsChanged) this.emitMergedOccupants();
   }
 
   connect(
@@ -502,21 +857,29 @@ export class LibraryPresenceClient {
     this.onStatusChange = onStatusChange ?? null;
     this.onLeaseLost = onLeaseLost ?? null;
     this.remoteAvatars.clear();
+    this.remoteAvatarSenderTs.clear();
+    this.remotePresenceIds.clear();
+    this.dbOccupants.clear();
+    this.liveDeskOverrides.clear();
     this.skewedResumeAnchors.clear();
     this.lastOccupants = [];
     this.fetchSeq = 0;
+    this.broadcastSeq = 0;
+    this.lastSyncReplyAt = 0;
     this.pendingLeaseSync = false;
     this.isLeavingDesk = false;
     this.isSubscribed = false;
 
-    const channel = supabase
-      .channel('studyhub-library-room-v1', {
-        config: {
-          private: false,
-          presence: { key: userId },
-          broadcast: { self: false },
-        },
-      })
+    const channel = supabase.channel('studyhub-library-room-v1', {
+      config: {
+        private: false,
+        presence: { key: userId },
+        broadcast: { self: false },
+      },
+    });
+    this.channel = channel;
+
+    channel
       .on(
         'postgres_changes',
         { event: '*', schema: 'public', table: 'library_desks' },
@@ -532,29 +895,122 @@ export class LibraryPresenceClient {
         let changed = false;
         for (const left of leftPresences) {
           const uid = typeof left?.userId === 'string' ? left.userId : null;
-          if (uid && this.remoteAvatars.delete(uid)) changed = true;
+          if (uid) {
+            this.remotePresenceIds.delete(uid);
+            this.remoteAvatarSenderTs.delete(uid);
+            if (this.remoteAvatars.delete(uid)) changed = true;
+          }
         }
         if (changed) this.emitAvatars();
       })
       .on('broadcast', { event: 'avatar_move' }, ({ payload }) => {
         if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
-        const parsed = sanitizeAvatarState(payload as Record<string, unknown>, Date.now());
-        if (!parsed || parsed.userId === this.activeUserId) return;
+        const rxNow = Date.now();
+        const parsedWithTs = sanitizeAvatarState(payload as Record<string, unknown>, rxNow);
+        if (!parsedWithTs || parsedWithTs.userId === this.activeUserId) return;
+        const { senderTs, ...parsed } = parsedWithTs;
+        const prevSenderTs = this.remoteAvatarSenderTs.get(parsed.userId);
+        if (prevSenderTs !== undefined && prevSenderTs > senderTs) return;
+
+        this.remoteAvatarSenderTs.set(parsed.userId, senderTs);
         this.remoteAvatars.set(parsed.userId, parsed);
         this.emitAvatars();
+
+        if (parsed.deskIndex === null) {
+          const override = this.liveDeskOverrides.get(parsed.userId);
+          const shouldClearSeat =
+            (!override || senderTs > override.sentAt) &&
+            (this.dbOccupants.has(parsed.userId) || (override !== undefined && override.occupant !== null));
+          if (shouldClearSeat) {
+            this.liveDeskOverrides.set(parsed.userId, {
+              occupant: null,
+              sentAt: senderTs,
+              seq: 0,
+              receivedAt: rxNow,
+            });
+            this.emitMergedOccupants();
+          }
+        }
+      })
+      .on('broadcast', { event: 'desk_state' }, ({ payload }) => {
+        if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
+        const rxNow = Date.now();
+        const parsed = sanitizeDeskBroadcast(payload as Record<string, unknown>, rxNow);
+        if (!parsed || parsed.userId === this.activeUserId) return;
+        if (!this.isNewerDeskSignal(parsed.userId, parsed.sentAt, parsed.seq)) return;
+
+        this.liveDeskOverrides.set(parsed.userId, {
+          occupant: parsed.occupant,
+          sentAt: parsed.sentAt,
+          seq: parsed.seq,
+          receivedAt: rxNow,
+        });
+
+        const existingAvatar = this.remoteAvatars.get(parsed.userId);
+        if (existingAvatar) {
+          const avatarTs = this.remoteAvatarSenderTs.get(parsed.userId) ?? -1;
+          if (parsed.sentAt >= avatarTs) {
+            this.remoteAvatarSenderTs.set(parsed.userId, parsed.sentAt);
+            this.remoteAvatars.set(
+              parsed.userId,
+              parsed.occupant
+                ? {
+                    ...existingAvatar,
+                    displayName: parsed.occupant.displayName,
+                    avatarColor: parsed.occupant.avatarColor,
+                    avatarAppearance: parsed.occupant.avatarAppearance,
+                    deskIndex: parsed.occupant.deskIndex,
+                    studyMode: parsed.occupant.studyMode,
+                    isStudying: parsed.occupant.isStudying,
+                    isPaused: parsed.occupant.isPaused,
+                    updatedAt: rxNow,
+                  }
+                : {
+                    ...existingAvatar,
+                    deskIndex: null,
+                    isStudying: false,
+                    isPaused: false,
+                    updatedAt: rxNow,
+                  }
+            );
+            this.emitAvatars();
+          }
+        }
+
+        this.emitMergedOccupants();
+      })
+      .on('broadcast', { event: 'room_sync_request' }, ({ payload }) => {
+        if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
+        const requesterId = (payload as Record<string, unknown>).requesterId;
+        if (requesterId === this.activeUserId) return;
+        this.respondToRoomSyncRequest();
       })
       .subscribe((status) => {
         if (status === 'SUBSCRIBED') {
           this.isSubscribed = true;
           this.onStatusChange?.('connected');
           if (this.currentPayload) {
+            this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
             void this.renewCurrentLease();
           } else {
             void this.fetchActiveDesks();
           }
           if (this.lastPresenceState) {
-            void channel.track({ ...this.lastPresenceState, ts: Date.now() });
+            const snapshot = { ...this.lastPresenceState, ts: Date.now() };
+            void channel.track(snapshot);
+            if (!this.currentPayload) {
+              void channel.send({
+                type: 'broadcast',
+                event: 'avatar_move',
+                payload: snapshot,
+              });
+            }
           }
+          void channel.send({
+            type: 'broadcast',
+            event: 'room_sync_request',
+            payload: { requesterId: userId, ts: Date.now() },
+          });
         } else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
           this.isSubscribed = false;
           this.onStatusChange?.('error');
@@ -564,13 +1020,19 @@ export class LibraryPresenceClient {
         }
       });
 
-    this.channel = channel;
     this.heartbeatTimer = window.setInterval(() => {
       if (this.currentPayload) void this.renewCurrentLease();
-      if (this.isSubscribed && this.channel && this.lastPresenceState) {
+    }, LEASE_HEARTBEAT_MS);
+
+    this.keepaliveTimer = window.setInterval(() => {
+      if (!this.isSubscribed || !this.channel) return;
+      if (this.lastPresenceState) {
         void this.channel.track({ ...this.lastPresenceState, ts: Date.now() });
       }
-    }, LEASE_HEARTBEAT_MS);
+      if (this.currentPayload) {
+        this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
+      }
+    }, PRESENCE_KEEPALIVE_MS);
 
     this.refreshTimer = window.setInterval(() => {
       void this.fetchActiveDesks();
@@ -589,9 +1051,11 @@ export class LibraryPresenceClient {
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
       if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
+      if (this.keepaliveTimer !== null) window.clearInterval(this.keepaliveTimer);
       if (this.refreshTimer !== null) window.clearInterval(this.refreshTimer);
       if (this.pruneTimer !== null) window.clearInterval(this.pruneTimer);
       this.heartbeatTimer = null;
+      this.keepaliveTimer = null;
       this.refreshTimer = null;
       this.pruneTimer = null;
       if (this.channel) {
@@ -607,6 +1071,10 @@ export class LibraryPresenceClient {
       this.isSubscribed = false;
       this.lastPresenceState = null;
       this.remoteAvatars.clear();
+      this.remoteAvatarSenderTs.clear();
+      this.remotePresenceIds.clear();
+      this.dbOccupants.clear();
+      this.liveDeskOverrides.clear();
       this.skewedResumeAnchors.clear();
       this.lastOccupants = [];
       this.pendingLeaseSync = false;
@@ -686,18 +1154,35 @@ export class LibraryPresenceClient {
       return { acquired: false, error: `Desk ${payload.deskIndex + 1} is already occupied.` };
     }
 
-    this.currentPayload = { ...payload, lastHeartbeat: Date.now() };
+    const now = Date.now();
+    this.currentPayload = { ...payload, lastHeartbeat: now };
+    if (this.lastPresenceState) {
+      this.lastPresenceState = {
+        ...this.lastPresenceState,
+        displayName: payload.displayName,
+        avatarColor: payload.avatarColor,
+        avatarAppearance: payload.avatarAppearance,
+        deskIndex: payload.deskIndex,
+        studyMode: payload.studyMode,
+        isStudying: payload.isStudying,
+        isPaused: payload.isPaused,
+        isMoving: false,
+      };
+      if (this.channel && this.isSubscribed) {
+        void this.channel.track({ ...this.lastPresenceState, ts: now });
+      }
+    }
+    this.broadcastDeskState(payload.deskIndex, this.currentPayload);
     // The reservation RPC is authoritative. The UI can switch to the seated pose
     // immediately after that succeeds while this reconciliation runs in the background.
     void this.fetchActiveDesks();
     return { acquired: true };
   }
 
-  async syncCurrentSessionState(
-    updates: Pick<LibraryOccupant, 'studyMode' | 'subject' | 'topic' | 'isStudying' | 'isPaused' | 'accumulatedMs' | 'lastResumeAt'>
-  ): Promise<boolean> {
+  async syncCurrentSessionState(updates: DeskStateUpdates): Promise<boolean> {
     if (!this.currentPayload) return false;
     this.currentPayload = { ...this.currentPayload, ...updates, lastHeartbeat: Date.now() };
+    this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
     if (this.leaseRenewalPromise) {
       // An older renewal/sync RPC is already in flight with a stale payload snapshot;
       // mark for one immediate follow-up sync so timer Start/Pause/Mode edits are never dropped.
@@ -713,12 +1198,28 @@ export class LibraryPresenceClient {
   async refreshAfterResume(): Promise<void> {
     if (!supabase || !this.activeUserId) return;
     if (this.currentPayload) {
+      this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
       await this.renewCurrentLease();
     } else {
       await this.fetchActiveDesks();
     }
-    if (this.channel && this.isSubscribed && this.lastPresenceState) {
-      void this.channel.track({ ...this.lastPresenceState, ts: Date.now() });
+    if (this.channel && this.isSubscribed) {
+      if (this.lastPresenceState) {
+        const snapshot = { ...this.lastPresenceState, ts: Date.now() };
+        void this.channel.track(snapshot);
+        if (!this.currentPayload) {
+          void this.channel.send({
+            type: 'broadcast',
+            event: 'avatar_move',
+            payload: snapshot,
+          });
+        }
+      }
+      void this.channel.send({
+        type: 'broadcast',
+        event: 'room_sync_request',
+        payload: { requesterId: this.activeUserId, ts: Date.now() },
+      });
     }
   }
 
@@ -819,6 +1320,7 @@ export class LibraryPresenceClient {
 
       this.pendingLeaseSync = false;
       this.currentPayload = null;
+      this.broadcastDeskState(null);
       this.onLeaseLost?.();
       await this.fetchActiveDesks();
       return false;
@@ -833,6 +1335,9 @@ export class LibraryPresenceClient {
     this.isLeavingDesk = true;
     this.pendingLeaseSync = false;
     this.currentPayload = null;
+    if (deskIndex !== null || previousPayload) {
+      this.broadcastDeskState(null);
+    }
     if (!supabase || deskIndex === null) {
       this.isLeavingDesk = false;
       return true;
@@ -845,6 +1350,9 @@ export class LibraryPresenceClient {
       });
       if (error) {
         this.currentPayload = previousPayload;
+        if (previousPayload) {
+          this.broadcastDeskState(previousPayload.deskIndex, previousPayload);
+        }
         this.onStatusChange?.('error');
         return false;
       }

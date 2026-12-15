@@ -595,6 +595,7 @@ where not exists (
   where p.id = d.user_id and coalesce(p.leaderboard_opt_in, true)
 );
 
+alter table public.library_desks replica identity full;
 alter table public.library_desks enable row level security;
 create policy "Authenticated users can view active library desks"
   on public.library_desks for select to authenticated using (expires_at > now());
