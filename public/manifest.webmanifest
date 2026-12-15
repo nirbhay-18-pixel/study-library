@@ -1,0 +1,21 @@
+{
+  "name": "StudyHub - Virtual Study Library",
+  "short_name": "StudyHub",
+  "description": "Study together in a virtual 3D library. Track your study time and stay motivated.",
+  "start_url": "/",
+  "display": "standalone",
+  "background_color": "#f9fafb",
+  "theme_color": "#10b981",
+  "orientation": "portrait-primary",
+  "icons": [
+    {
+      "src": "/icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any"
+    }
+  ],
+  "categories": ["education", "productivity"],
+  "lang": "en",
+  "dir": "ltr"
+}
