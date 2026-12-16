@@ -52,6 +52,7 @@ import {
   computeOccupantDuration,
   type LibraryOccupant,
   type RemoteAvatarState,
+  type StandAvatarSnapshot,
 } from '../services/libraryPresence';
 import type { StudyMode } from '../types';
 import {
@@ -3790,29 +3791,33 @@ export default function Library3D({
       }
     }
 
+    const shareLive = Boolean(profile?.shareLiveStatus);
+    const standSnapshot: StandAvatarSnapshot = {
+      displayName: publicDisplayName,
+      avatarColor: publicAvatarColor,
+      avatarAppearance: publicAppearance,
+      x: playerPositionRef.current.x,
+      z: playerPositionRef.current.z,
+      rotationY: playerRotationRef.current,
+      studyMode: 'book',
+      isStudying: shareLive && currentSession?.status === 'active',
+      isPaused: shareLive && currentSession?.status === 'paused',
+    };
+
     if (presenceRef.current && user && isRealtimeEligible) {
-      const shareLive = Boolean(profile?.shareLiveStatus);
       presenceRef.current.publishAvatarState(
         {
           userId: user.id,
-          displayName: publicDisplayName,
-          avatarColor: publicAvatarColor,
-          avatarAppearance: publicAppearance,
-          x: playerPositionRef.current.x,
-          z: playerPositionRef.current.z,
-          rotationY: playerRotationRef.current,
+          ...standSnapshot,
           isMoving: false,
           deskIndex: null,
-          studyMode: 'book',
-          isStudying: shareLive && currentSession?.status === 'active',
-          isPaused: shareLive && currentSession?.status === 'paused',
         },
         true
       );
     }
 
     if (presenceRef.current && leavingDesk !== null) {
-      const released = await presenceRef.current.leaveDesk(leavingDesk);
+      const released = await presenceRef.current.leaveDesk(leavingDesk, standSnapshot);
       if (!released) {
         leavingDeskRef.current = null;
         setSelectedDesk(leavingDesk);

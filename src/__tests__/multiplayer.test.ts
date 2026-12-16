@@ -1002,4 +1002,272 @@ describe('Multiplayer LibraryPresenceClient', () => {
 
     off();
   });
+
+  it('keeps standing-up remote users visible via leaveDesk standAvatar, independent move timestamps, and DB release reconciliation', async () => {
+    vi.useFakeTimers();
+    const baseNow = 1_770_000_000_000;
+    vi.setSystemTime(baseNow);
+
+    const viewer = new LibraryPresenceClient();
+    let occupants: LibraryOccupant[] = [];
+    let avatars: RemoteAvatarState[] = [];
+    const off = viewer.connect(
+      'viewer-user',
+      (occ) => { occupants = occ; },
+      undefined,
+      undefined,
+      (nextAvatars) => { avatars = nextAvatars; }
+    );
+
+    // 1) Peer was only in DB occupants (never in remoteAvatars yet), then broadcasts desk_state stand-up with standAvatar
+    mocks.desks.set(2, {
+      desk_index: 2,
+      user_id: 'remote-stand',
+      display_name: 'Remote Stand',
+      avatar_color: '#3b82f6',
+      study_mode: 'book',
+      subject: '',
+      topic: '',
+      class_name: '',
+      academic_year: '',
+      institution_name: '',
+      course_name: '',
+      profile_bio: '',
+      share_display_name: true,
+      share_profile_details: false,
+      share_live_status: false,
+      share_study_timer: true,
+      share_study_stats: false,
+      share_weekly_stats: false,
+      share_monthly_stats: false,
+      share_subject_breakdown: false,
+      share_topic_breakdown: false,
+      is_studying: false,
+      is_paused: false,
+      accumulated_ms: 0,
+      last_resume_at: null,
+      joined_at: new Date(baseNow).toISOString(),
+      expires_at: new Date(baseNow + 45_000).toISOString(),
+      updated_at: new Date(baseNow).toISOString(),
+    });
+    await viewer.fetchActiveDesks();
+    expect(occupants.find((o) => o.userId === 'remote-stand')?.deskIndex).toBe(2);
+    expect(avatars.find((a) => a.userId === 'remote-stand')).toBeUndefined();
+
+    mocks.emit('broadcast:desk_state', {
+      payload: {
+        userId: 'remote-stand',
+        deskIndex: null,
+        sentAt: baseNow + 200,
+        seq: 1,
+        standAvatar: {
+          displayName: 'Remote Stand',
+          avatarColor: '#3b82f6',
+          x: 1.08,
+          z: -1.28,
+          rotationY: 0.4,
+          studyMode: 'book',
+          isStudying: false,
+          isPaused: false,
+        },
+      },
+    });
+    expect(occupants.find((o) => o.userId === 'remote-stand')).toBeUndefined();
+    expect(avatars.find((a) => a.userId === 'remote-stand')).toEqual(
+      expect.objectContaining({
+        userId: 'remote-stand',
+        deskIndex: null,
+        x: 1.08,
+        z: -1.28,
+      })
+    );
+
+    // 2) An earlier-timestamped avatar_move (sent 10ms before leaveDesk desk_state) must still apply stand coordinates
+    mocks.emit('broadcast:desk_state', {
+      payload: {
+        userId: 'remote-stand',
+        deskIndex: null,
+        sentAt: baseNow + 500,
+        seq: 2,
+      },
+    });
+    mocks.emit('broadcast:avatar_move', {
+      payload: {
+        userId: 'remote-stand',
+        displayName: 'Remote Stand',
+        avatarColor: '#3b82f6',
+        x: -3.18,
+        z: 1.92,
+        rotationY: 1.1,
+        isMoving: false,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+        ts: baseNow + 490,
+      },
+    });
+    expect(avatars.find((a) => a.userId === 'remote-stand')).toEqual(
+      expect.objectContaining({ x: -3.18, z: 1.92, deskIndex: null })
+    );
+
+    // 3) presence:leave never wipes an avatar while currentPresences still holds active metas for that uid
+    mocks.emit('presence:leave', {
+      key: 'remote-stand',
+      currentPresences: [{ userId: 'remote-stand', phx_ref: 'new-ref' }],
+      leftPresences: [{ userId: 'remote-stand', phx_ref: 'old-ref' }],
+    });
+    expect(avatars.find((a) => a.userId === 'remote-stand')).toBeDefined();
+
+    // 4) If a seated peer loses DB row without a stand-up broadcast while still in presenceState, fetchActiveDesks un-hides them
+    mocks.desks.set(1, {
+      desk_index: 1,
+      user_id: 'db-release-peer',
+      display_name: 'DB Peer',
+      avatar_color: '#f59e0b',
+      study_mode: 'book',
+      subject: '',
+      topic: '',
+      class_name: '',
+      academic_year: '',
+      institution_name: '',
+      course_name: '',
+      profile_bio: '',
+      share_display_name: true,
+      share_profile_details: false,
+      share_live_status: false,
+      share_study_timer: true,
+      share_study_stats: false,
+      share_weekly_stats: false,
+      share_monthly_stats: false,
+      share_subject_breakdown: false,
+      share_topic_breakdown: false,
+      is_studying: false,
+      is_paused: false,
+      accumulated_ms: 0,
+      last_resume_at: null,
+      joined_at: new Date(baseNow).toISOString(),
+      expires_at: new Date(baseNow + 45_000).toISOString(),
+      updated_at: new Date(baseNow).toISOString(),
+    });
+    mocks.setPresenceState({
+      'db-release-peer': [
+        {
+          userId: 'db-release-peer',
+          displayName: 'DB Peer',
+          avatarColor: '#f59e0b',
+          x: -1.08,
+          z: -1.28,
+          rotationY: 0,
+          isMoving: false,
+          deskIndex: 1,
+          studyMode: 'book',
+          isStudying: false,
+          isPaused: false,
+          ts: baseNow + 600,
+        },
+      ],
+    });
+    mocks.emit('presence:sync');
+    await viewer.fetchActiveDesks();
+    expect(avatars.find((a) => a.userId === 'db-release-peer')?.deskIndex).toBe(1);
+
+    vi.setSystemTime(baseNow + 700);
+    mocks.desks.delete(1);
+    await viewer.fetchActiveDesks();
+    expect(avatars.find((a) => a.userId === 'db-release-peer')?.deskIndex).toBeNull();
+
+    // 5) Repeated forced publishAvatarState on stand-up does not duplicate channel.track when presence fields match
+    mocks.trackSpy.mockClear();
+    mocks.sendSpy.mockClear();
+    viewer.publishAvatarState(
+      {
+        userId: 'viewer-user',
+        displayName: 'Viewer',
+        avatarColor: '#10b981',
+        x: 0,
+        z: 0.2,
+        rotationY: Math.PI,
+        isMoving: false,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+      },
+      true
+    );
+    viewer.publishAvatarState(
+      {
+        userId: 'viewer-user',
+        displayName: 'Viewer',
+        avatarColor: '#10b981',
+        x: 0,
+        z: 0.2,
+        rotationY: Math.PI,
+        isMoving: false,
+        deskIndex: null,
+        studyMode: 'book',
+        isStudying: false,
+        isPaused: false,
+      },
+      true
+    );
+    expect(mocks.trackSpy).toHaveBeenCalledTimes(1);
+
+    // leaveDesk includes standAvatar snapshot in desk_state broadcast
+    await viewer.occupyDesk({
+      userId: 'viewer-user',
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      deskIndex: 0,
+      studyMode: 'book',
+      subject: '',
+      topic: '',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: false,
+      shareStudyTimer: true,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: false,
+      isPaused: false,
+      accumulatedMs: 0,
+      lastResumeAt: null,
+      joinedAt: Date.now(),
+      lastHeartbeat: Date.now(),
+    });
+    mocks.sendSpy.mockClear();
+    await viewer.leaveDesk(0, {
+      displayName: 'Viewer',
+      avatarColor: '#10b981',
+      x: -3.18,
+      z: -1.28,
+      rotationY: Math.PI,
+      studyMode: 'book',
+      isStudying: false,
+      isPaused: false,
+    });
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({
+        type: 'broadcast',
+        event: 'desk_state',
+        payload: expect.objectContaining({
+          userId: 'viewer-user',
+          deskIndex: null,
+          standAvatar: expect.objectContaining({ x: -3.18, z: -1.28 }),
+        }),
+      })
+    );
+
+    off();
+    vi.useRealTimers();
+  });
 });
