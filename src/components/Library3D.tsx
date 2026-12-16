@@ -69,6 +69,7 @@ import {
   getRoomBounds,
   getSideBookshelfZPositions,
   isBlockedPlayerPosition,
+  isPointNearEntranceDoor,
   resolveThirdPersonCameraPosition,
   type RoomBounds,
 } from '../utils/libraryLayout';
@@ -1716,10 +1717,16 @@ function Walls({ roomBounds, assets }: { roomBounds: RoomBounds; assets: SharedL
  */
 function LibraryEntrance({
   playerPositionRef,
+  isLocalSeatedRef,
+  remoteStandingAvatarsRef,
+  remoteVisualPositionsRef,
   roomBounds,
   assets,
 }: {
   playerPositionRef: MutableRefObject<THREE.Vector3>;
+  isLocalSeatedRef: MutableRefObject<boolean>;
+  remoteStandingAvatarsRef: MutableRefObject<RemoteAvatarState[]>;
+  remoteVisualPositionsRef: MutableRefObject<Map<string, { x: number; z: number }>>;
   roomBounds: RoomBounds;
   assets: SharedLibraryAssets;
 }) {
@@ -1730,9 +1737,31 @@ function LibraryEntrance({
   useFrame((_, delta) => {
     const px = playerPositionRef.current.x;
     const pz = playerPositionRef.current.z;
-    const distToDoor = Math.hypot(px, pz - roomBounds.minZ);
-    const targetOpen = distToDoor < 2.7 ? 1 : 0;
-    const alpha = 1 - Math.exp(-7.5 * Math.min(delta, 0.05));
+    let someoneNearDoor =
+      !isLocalSeatedRef.current && isPointNearEntranceDoor(px, pz, roomBounds);
+
+    if (!someoneNearDoor) {
+      const avatars = remoteStandingAvatarsRef.current;
+      for (let i = 0; i < avatars.length; i++) {
+        if (isPointNearEntranceDoor(avatars[i].x, avatars[i].z, roomBounds)) {
+          someoneNearDoor = true;
+          break;
+        }
+      }
+    }
+
+    if (!someoneNearDoor) {
+      for (const pos of remoteVisualPositionsRef.current.values()) {
+        if (isPointNearEntranceDoor(pos.x, pos.z, roomBounds)) {
+          someoneNearDoor = true;
+          break;
+        }
+      }
+    }
+
+    const targetOpen = someoneNearDoor ? 1 : 0;
+    const rate = targetOpen > openAmountRef.current ? 10 : 7;
+    const alpha = 1 - Math.exp(-rate * Math.min(delta, 0.05));
     openAmountRef.current += (targetOpen - openAmountRef.current) * alpha;
     const angle = openAmountRef.current * (Math.PI * 0.44);
     if (leftDoorRef.current) leftDoorRef.current.rotation.y = angle;
@@ -2192,9 +2221,11 @@ function PlayerCharacter({
 function RemotePlayerCharacter({
   avatar,
   assets,
+  visualPositionsRef,
 }: {
   avatar: RemoteAvatarState;
   assets: SharedLibraryAssets;
+  visualPositionsRef: MutableRefObject<Map<string, { x: number; z: number }>>;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const remoteMovingRef = useRef(avatar.isMoving);
@@ -2227,6 +2258,17 @@ function RemotePlayerCharacter({
     groupRef.current.rotation.y = initialTransform.rotation[1];
   }, [initialTransform]);
 
+  useEffect(() => {
+    const map = visualPositionsRef.current;
+    map.set(avatar.userId, {
+      x: initialTransform.position[0],
+      z: initialTransform.position[2],
+    });
+    return () => {
+      map.delete(avatar.userId);
+    };
+  }, [avatar.userId, initialTransform, visualPositionsRef]);
+
   useFrame((_, delta) => {
     if (!groupRef.current) return;
     const alpha = 1 - Math.exp(-16 * Math.min(delta, 0.05));
@@ -2241,6 +2283,14 @@ function RemotePlayerCharacter({
     } else {
       cur.x += dx * alpha;
       cur.z += dz * alpha;
+    }
+
+    const tracked = visualPositionsRef.current.get(avatar.userId);
+    if (tracked) {
+      tracked.x = cur.x;
+      tracked.z = cur.z;
+    } else {
+      visualPositionsRef.current.set(avatar.userId, { x: cur.x, z: cur.z });
     }
 
     const rotDiff = Math.atan2(
@@ -2411,6 +2461,11 @@ function LibraryScene({
     () => new Set<number>(occupantsByDesk.keys()),
     [occupantsByDesk]
   );
+  const isLocalSeatedRef = useRef(selectedDesk !== null);
+  isLocalSeatedRef.current = selectedDesk !== null;
+  const remoteStandingAvatarsRef = useRef<RemoteAvatarState[]>(remoteStandingAvatars);
+  remoteStandingAvatarsRef.current = remoteStandingAvatars;
+  const remoteVisualPositionsRef = useRef(new Map<string, { x: number; z: number }>());
 
   const shadowMapSize = isTouchDevice ? 1024 : 2048;
 
@@ -2454,7 +2509,14 @@ function LibraryScene({
 
       <Floor roomBounds={roomBounds} assets={assets} />
       <Walls roomBounds={roomBounds} assets={assets} />
-      <LibraryEntrance playerPositionRef={playerPositionRef} roomBounds={roomBounds} assets={assets} />
+      <LibraryEntrance
+        playerPositionRef={playerPositionRef}
+        isLocalSeatedRef={isLocalSeatedRef}
+        remoteStandingAvatarsRef={remoteStandingAvatarsRef}
+        remoteVisualPositionsRef={remoteVisualPositionsRef}
+        roomBounds={roomBounds}
+        assets={assets}
+      />
       <StudyHubFocusWall
         roomBounds={roomBounds}
         activeStudentsCount={communityActiveCount}
@@ -2535,7 +2597,12 @@ function LibraryScene({
       })}
 
       {remoteStandingAvatars.map((avatar) => (
-        <RemotePlayerCharacter key={avatar.userId} avatar={avatar} assets={assets} />
+        <RemotePlayerCharacter
+          key={avatar.userId}
+          avatar={avatar}
+          assets={assets}
+          visualPositionsRef={remoteVisualPositionsRef}
+        />
       ))}
 
       {showPlayer && (

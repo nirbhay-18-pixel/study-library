@@ -10,6 +10,7 @@ export const ENTRANCE_DOOR_HALF_WIDTH = 1.05;
 export const ENTRANCE_PORCH_MIN_Z = -6.7;
 export const ENTRANCE_PORCH_HALF_WIDTH = 1.75;
 export const ENTRANCE_PASSAGE_HALF_WIDTH = 0.82;
+export const ENTRANCE_DOOR_TRIGGER_RADIUS = 2.7;
 
 export interface RoomBounds {
   halfWidth: number;
@@ -107,6 +108,39 @@ export function getDeskCollisionBoxes(deskPositions: Array<[number, number, numb
     maxZ: dz + 0.38,
     maxY: 1.05,
   }));
+}
+
+/**
+ * Checks whether (x, z) is within the approach radius of the double entrance doors.
+ */
+export function isPointNearEntranceDoor(
+  x: number,
+  z: number,
+  roomBounds: RoomBounds,
+  triggerRadius = ENTRANCE_DOOR_TRIGGER_RADIUS
+): boolean {
+  return Number.isFinite(x) && Number.isFinite(z) && Math.hypot(x, z - roomBounds.minZ) < triggerRadius;
+}
+
+/**
+ * Determines whether the entrance double doors should swing open because the local
+ * standing player or any nearby remote standing character is approaching or walking through.
+ */
+export function shouldOpenEntranceDoor(
+  localPlayer: { x: number; z: number; isSeated: boolean },
+  remotePlayers: ReadonlyArray<{ x: number; z: number }>,
+  roomBounds: RoomBounds,
+  triggerRadius = ENTRANCE_DOOR_TRIGGER_RADIUS
+): boolean {
+  if (!localPlayer.isSeated && isPointNearEntranceDoor(localPlayer.x, localPlayer.z, roomBounds, triggerRadius)) {
+    return true;
+  }
+  for (let i = 0; i < remotePlayers.length; i++) {
+    if (isPointNearEntranceDoor(remotePlayers[i].x, remotePlayers[i].z, roomBounds, triggerRadius)) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /**

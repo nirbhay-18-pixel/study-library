@@ -12,7 +12,9 @@ import {
   getFurnitureCollisionBoxes,
   getRoomBounds,
   isBlockedPlayerPosition,
+  isPointNearEntranceDoor,
   resolveThirdPersonCameraPosition,
+  shouldOpenEntranceDoor,
 } from '../utils/libraryLayout';
 import { SEATED_STUDY_POSE, resolveDeskStudyMode } from '../components/Library3D';
 import { DEFAULT_FOCUS_BOARD_CONFIG, wrapCanvasText } from '../components/LibraryFocusWall';
@@ -216,5 +218,41 @@ describe('Library Layout, Entrance, 4-Side Sitting, Per-Desk Mode & Camera Bound
       expect(palmWorld.z).toBeGreaterThanOrEqual(-0.14);
       expect(palmWorld.z).toBeLessThanOrEqual(0.02);
     }
+  });
+
+  it('opens entrance doors for remote players passing through even while local player is seated', () => {
+    const bounds = getRoomBounds(8);
+    expect(isPointNearEntranceDoor(0, bounds.minZ + 1.2, bounds)).toBe(true);
+    expect(isPointNearEntranceDoor(0, 0.2, bounds)).toBe(false);
+
+    // Local seated player (even with stale position near door) does not prop doors open alone
+    expect(
+      shouldOpenEntranceDoor({ x: 0, z: bounds.minZ + 0.5, isSeated: true }, [], bounds)
+    ).toBe(false);
+
+    // Remote character approaching through porch or doorway opens doors on the viewer's screen
+    expect(
+      shouldOpenEntranceDoor(
+        { x: 1.08, z: 1.0, isSeated: true },
+        [{ x: 0, z: bounds.minZ - 0.8 }],
+        bounds
+      )
+    ).toBe(true);
+    expect(
+      shouldOpenEntranceDoor(
+        { x: 1.08, z: 1.0, isSeated: true },
+        [{ x: 0, z: bounds.minZ + 2.1 }],
+        bounds
+      )
+    ).toBe(true);
+
+    // Doors close again once remote players move well away from the doorway
+    expect(
+      shouldOpenEntranceDoor(
+        { x: 1.08, z: 1.0, isSeated: true },
+        [{ x: -1.08, z: 0.4 }],
+        bounds
+      )
+    ).toBe(false);
   });
 });
