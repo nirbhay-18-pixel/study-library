@@ -8,6 +8,17 @@ const mocks = vi.hoisted(() => {
   const untrackSpy = vi.fn(async () => 'ok');
   const sendSpy = vi.fn(async () => 'ok');
   const removeChannelSpy = vi.fn(async () => 'ok');
+  const teardownSpy = vi.fn();
+  const isConnectedSpy = vi.fn(() => true);
+  const realtimeConnectSpy = vi.fn();
+  const setAuthSpy = vi.fn(async () => undefined);
+  const getSessionSpy = vi.fn(async () => ({
+    data: { session: { access_token: 'token-initial', expires_at: Math.floor(Date.now() / 1000) + 3600 } },
+  }));
+  const refreshSessionSpy = vi.fn(async () => ({
+    data: { session: { access_token: 'token-refreshed', expires_at: Math.floor(Date.now() / 1000) + 3600 } },
+  }));
+  let lastRoomSubscribeCb: ((status: string) => void) | null = null;
 
   const channelMock = {
     on: vi.fn((type: string, filter: { event?: string }, cb: (p?: unknown) => void) => {
@@ -17,9 +28,11 @@ const mocks = vi.hoisted(() => {
       return channelMock;
     }),
     subscribe: vi.fn((cb?: (status: string) => void) => {
+      if (cb) lastRoomSubscribeCb = cb;
       cb?.('SUBSCRIBED');
       return channelMock;
     }),
+    teardown: teardownSpy,
     presenceState: vi.fn(() => presenceStateObj),
     track: trackSpy,
     untrack: untrackSpy,
@@ -35,6 +48,9 @@ const mocks = vi.hoisted(() => {
     emit: (key: string, payload?: unknown) => {
       for (const fn of handlers[key] ?? []) fn(payload);
     },
+    emitRoomStatus: (status: string) => {
+      lastRoomSubscribeCb?.(status);
+    },
     clearHandlers: () => {
       for (const k of Object.keys(handlers)) delete handlers[k];
     },
@@ -43,6 +59,12 @@ const mocks = vi.hoisted(() => {
     untrackSpy,
     sendSpy,
     removeChannelSpy,
+    teardownSpy,
+    isConnectedSpy,
+    realtimeConnectSpy,
+    setAuthSpy,
+    getSessionSpy,
+    refreshSessionSpy,
   };
 });
 
@@ -51,6 +73,15 @@ vi.mock('../lib/supabase', () => ({
   supabase: {
     channel: vi.fn(() => mocks.channelMock),
     removeChannel: mocks.removeChannelSpy,
+    realtime: {
+      isConnected: mocks.isConnectedSpy,
+      connect: mocks.realtimeConnectSpy,
+      setAuth: mocks.setAuthSpy,
+    },
+    auth: {
+      getSession: mocks.getSessionSpy,
+      refreshSession: mocks.refreshSessionSpy,
+    },
     from: vi.fn(() => ({
       select: vi.fn(() => ({
         gt: vi.fn(async () => ({
@@ -148,6 +179,13 @@ describe('Multiplayer LibraryPresenceClient', () => {
     mocks.untrackSpy.mockClear();
     mocks.sendSpy.mockClear();
     mocks.removeChannelSpy.mockClear();
+    mocks.teardownSpy.mockClear();
+    mocks.isConnectedSpy.mockReset();
+    mocks.isConnectedSpy.mockReturnValue(true);
+    mocks.realtimeConnectSpy.mockClear();
+    mocks.setAuthSpy.mockClear();
+    mocks.getSessionSpy.mockClear();
+    mocks.refreshSessionSpy.mockClear();
   });
 
   it('prevents two independent users from reserving the same desk simultaneously', async () => {
@@ -1266,6 +1304,118 @@ describe('Multiplayer LibraryPresenceClient', () => {
         }),
       })
     );
+
+    off();
+    vi.useRealTimers();
+  });
+
+  it('keeps throttled presence-backed laptops visible longer and heals auth, sockets, and expired seats after a 10-hour sleep', async () => {
+    vi.useFakeTimers();
+    const baseNow = 1_770_000_000_000;
+    vi.setSystemTime(baseNow);
+
+    const client = new LibraryPresenceClient();
+    let avatars: RemoteAvatarState[] = [];
+    const statuses: string[] = [];
+    const off = client.connect(
+      'sleep-user',
+      () => undefined,
+      (s) => statuses.push(s),
+      undefined,
+      (nextAvatars) => { avatars = nextAvatars; }
+    );
+
+    // Presence-backed peer from another throttled laptop survives past 22s (up to 70s)
+    mocks.setPresenceState({
+      'throttled-laptop': [
+        {
+          userId: 'throttled-laptop',
+          displayName: 'Throttled Laptop',
+          avatarColor: '#3b82f6',
+          x: 0.4,
+          z: -1.1,
+          rotationY: 0.2,
+          isMoving: true,
+          deskIndex: null,
+          studyMode: 'book',
+          isStudying: false,
+          isPaused: false,
+          ts: baseNow,
+        },
+      ],
+    });
+    mocks.emit('presence:sync');
+    expect(avatars.find((a) => a.userId === 'throttled-laptop')).toBeDefined();
+
+    // Advance 35s with presenceState held steady; pruneStaleAvatars must NOT evict the presence-backed peer
+    for (let i = 0; i < 7; i++) {
+      await vi.advanceTimersByTimeAsync(5_000);
+    }
+    expect(avatars.find((a) => a.userId === 'throttled-laptop')).toBeDefined();
+
+    // Seat the local user, then simulate a 10-hour laptop sleep where the DB lease expired and WebSocket died
+    await client.occupyDesk({
+      userId: 'sleep-user',
+      displayName: 'Sleep Student',
+      avatarColor: '#10b981',
+      deskIndex: 3,
+      studyMode: 'lecture',
+      subject: 'Math',
+      topic: 'Calculus',
+      className: '',
+      academicYear: '',
+      institutionName: '',
+      courseName: '',
+      profileBio: '',
+      shareDisplayName: true,
+      shareProfileDetails: false,
+      shareLiveStatus: true,
+      shareStudyTimer: true,
+      shareStudyStats: false,
+      shareWeeklyStats: false,
+      shareMonthlyStats: false,
+      shareSubjectBreakdown: false,
+      shareTopicBreakdown: false,
+      isStudying: true,
+      isPaused: false,
+      accumulatedMs: 120_000,
+      lastResumeAt: baseNow + 35_000,
+      joinedAt: baseNow,
+      lastHeartbeat: baseNow + 35_000,
+    });
+
+    mocks.desks.delete(3);
+    mocks.isConnectedSpy.mockReturnValue(false);
+    mocks.refreshSessionSpy.mockClear();
+    mocks.setAuthSpy.mockClear();
+    mocks.realtimeConnectSpy.mockClear();
+    mocks.sendSpy.mockClear();
+    mocks.clearHandlers();
+
+    const wakeTime = baseNow + 10 * 3_600_000;
+    vi.setSystemTime(wakeTime);
+
+    await Promise.all([client.refreshAfterResume(), client.refreshAfterResume()]);
+
+    expect(mocks.refreshSessionSpy).toHaveBeenCalledTimes(1);
+    expect(mocks.setAuthSpy).toHaveBeenCalledWith('token-refreshed');
+    expect(mocks.realtimeConnectSpy).toHaveBeenCalled();
+    expect(mocks.desks.get(3)?.user_id).toBe('sleep-user');
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'broadcast', event: 'desk_state', payload: expect.objectContaining({ userId: 'sleep-user', deskIndex: 3 }) })
+    );
+    expect(mocks.sendSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ type: 'broadcast', event: 'room_sync_request', payload: expect.objectContaining({ requesterId: 'sleep-user' }) })
+    );
+    // Resume grace period prevents instant wake eviction of existing remote avatars
+    expect(avatars.find((a) => a.userId === 'throttled-laptop')).toBeDefined();
+
+    // Subsequent channel error triggers automatic recovery re-subscription
+    mocks.isConnectedSpy.mockReturnValue(true);
+    mocks.emitRoomStatus('CHANNEL_ERROR');
+    expect(statuses[statuses.length - 1]).toBe('error');
+    await vi.advanceTimersByTimeAsync(1_600);
+    expect(statuses[statuses.length - 1]).toBe('connected');
 
     off();
     vi.useRealTimers();

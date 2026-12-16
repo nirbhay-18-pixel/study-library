@@ -2271,7 +2271,7 @@ function RemotePlayerCharacter({
 
   useFrame((_, delta) => {
     if (!groupRef.current) return;
-    const alpha = 1 - Math.exp(-16 * Math.min(delta, 0.05));
+    const alpha = 1 - Math.exp(-16 * Math.min(delta, 0.25));
     const cur = groupRef.current.position;
     const dx = targetRef.current.x - cur.x;
     const dz = targetRef.current.z - cur.z;
@@ -2388,7 +2388,7 @@ function WarmLibraryEnvironment() {
   return null;
 }
 
-function LibraryScene({
+const LibraryScene = memo(function LibraryScene({
   occupantsByDesk,
   remoteStandingAvatars,
   nowMs,
@@ -2636,7 +2636,7 @@ function LibraryScene({
       />
     </>
   );
-}
+});
 
 export default function Library3D({
   onExitToApp,
@@ -2848,13 +2848,21 @@ export default function Library3D({
       setNowMs(Date.now());
       void presenceRef.current?.refreshAfterResume();
     };
+    const handleResume = () => {
+      clearMovementInputs();
+      setIsPageVisible(document.visibilityState !== 'hidden');
+      setNowMs(Date.now());
+      void presenceRef.current?.refreshAfterResume();
+    };
 
     document.addEventListener('visibilitychange', handleVisibility);
+    document.addEventListener('resume', handleResume);
     window.addEventListener('online', handleOnline);
     window.addEventListener('focus', handleFocus);
     window.addEventListener('pageshow', handlePageShow);
     return () => {
       document.removeEventListener('visibilitychange', handleVisibility);
+      document.removeEventListener('resume', handleResume);
       window.removeEventListener('online', handleOnline);
       window.removeEventListener('focus', handleFocus);
       window.removeEventListener('pageshow', handlePageShow);
@@ -3395,6 +3403,13 @@ export default function Library3D({
     ]
   );
 
+  const handlePlayerMove = useCallback(
+    (x: number, z: number, rotY: number, moving: boolean) => {
+      publishAvatar(x, z, rotY, moving, false);
+    },
+    [publishAvatar]
+  );
+
   useEffect(() => {
     if (!isRealtimeEligible || !user) return;
     publishAvatar(
@@ -3656,7 +3671,7 @@ export default function Library3D({
         totalMs += computeOccupantDuration(occ, nowMs);
       }
     }
-    return totalMs / 3_600_000;
+    return Math.round((totalMs / 3_600_000) * 10) / 10;
   }, [sessions, currentSession, occupantsByDesk, nowMs]);
   const use2DFallback = hasWebGLError || Boolean(profile?.disable3D);
   const explicitReducedGraphics = Boolean(profile?.reducedGraphics);
@@ -4535,7 +4550,7 @@ export default function Library3D({
                   maxZoomOut={maxZoomOut}
                   selectedDesk={selectedDesk}
                   onNearbyDesk={setNearbyDesk}
-                  onPlayerMove={(x, z, rotY, moving) => publishAvatar(x, z, rotY, moving, false)}
+                  onPlayerMove={handlePlayerMove}
                   showPlayer={selectedDesk === null}
                   deskPositions={roomDeskPositions}
                   roomBounds={roomBounds}

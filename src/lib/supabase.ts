@@ -109,12 +109,22 @@ const resolved = resolveSupabaseConfig({
 
 export const isSupabaseConfigured = resolved.isConfigured;
 
+const canUseRealtimeWorker =
+  typeof window !== 'undefined' &&
+  typeof Worker !== 'undefined' &&
+  typeof Blob !== 'undefined' &&
+  typeof URL !== 'undefined' &&
+  typeof URL.createObjectURL === 'function';
+
 export const supabase: SupabaseClient | null = isSupabaseConfigured
   ? createClient(resolved.url, resolved.key, {
       auth: {
         persistSession: true,
         autoRefreshToken: true,
         detectSessionInUrl: true,
+      },
+      realtime: {
+        worker: canUseRealtimeWorker,
       },
     })
   : null;

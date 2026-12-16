@@ -14,9 +14,71 @@ const LEASE_HEARTBEAT_MS = 20_000;
 const PRESENCE_KEEPALIVE_MS = 8_000;
 const OCCUPANCY_REFRESH_MS = 10_000;
 const STALE_AVATAR_MS = 22_000;
+const PRESENCE_BACKED_STALE_AVATAR_MS = 70_000;
+const RESUME_GRACE_MS = 12_000;
+const SLEEP_JUMP_THRESHOLD_MS = 20_000;
 const STALE_OVERRIDE_MS = 35_000;
 const SYNC_REPLY_THROTTLE_MS = 400;
+const SYNC_REPLY_TTL_MS = 60_000;
 const MOVE_THROTTLE_MS = 65;
+
+/**
+ * Schedules a recurring callback backed by an inline Web Worker when supported,
+ * avoiding desktop/laptop background-tab setInterval throttling (60s+) that would
+ * otherwise stall seat lease renewals and presence keepalives.
+ */
+function createBackgroundInterval(fn: () => void, intervalMs: number): () => void {
+  const safeMs = Math.max(250, Math.floor(intervalMs));
+  if (
+    typeof window !== 'undefined' &&
+    typeof Worker !== 'undefined' &&
+    typeof Blob !== 'undefined' &&
+    typeof URL !== 'undefined' &&
+    typeof URL.createObjectURL === 'function'
+  ) {
+    try {
+      const script = `
+        var t = setInterval(function(){ postMessage(1); }, ${safeMs});
+        addEventListener('message', function(e){
+          if (e.data === 'stop' && t !== null) { clearInterval(t); t = null; }
+        });
+      `;
+      const blob = new Blob([script], { type: 'application/javascript' });
+      const workerUrl = URL.createObjectURL(blob);
+      const worker = new Worker(workerUrl);
+      let disposed = false;
+      let fallbackId: ReturnType<typeof globalThis.setInterval> | null = null;
+      worker.onmessage = () => {
+        if (!disposed) fn();
+      };
+      worker.onerror = () => {
+        worker.terminate();
+        URL.revokeObjectURL?.(workerUrl);
+        if (!disposed && fallbackId === null) {
+          fallbackId = globalThis.setInterval(fn, safeMs);
+        }
+      };
+      return () => {
+        disposed = true;
+        try {
+          worker.postMessage('stop');
+        } catch {
+          // Ignore teardown post errors
+        }
+        worker.terminate();
+        URL.revokeObjectURL?.(workerUrl);
+        if (fallbackId !== null) {
+          globalThis.clearInterval(fallbackId);
+          fallbackId = null;
+        }
+      };
+    } catch {
+      // Fall back to main-thread interval if Blob Workers are disallowed
+    }
+  }
+  const id = globalThis.setInterval(fn, safeMs);
+  return () => globalThis.clearInterval(id);
+}
 
 export interface LibraryOccupant {
   userId: string;
@@ -453,10 +515,12 @@ function sanitizeDeskBroadcast(
 export class LibraryPresenceClient {
   private channel: RealtimeChannel | null = null;
   private dbChannel: RealtimeChannel | null = null;
-  private heartbeatTimer: number | null = null;
-  private keepaliveTimer: number | null = null;
-  private refreshTimer: number | null = null;
-  private pruneTimer: number | null = null;
+  private stopHeartbeatTimer: (() => void) | null = null;
+  private stopKeepaliveTimer: (() => void) | null = null;
+  private stopRefreshTimer: (() => void) | null = null;
+  private stopPruneTimer: (() => void) | null = null;
+  private reconnectTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
+  private followUpSyncTimer: ReturnType<typeof globalThis.setTimeout> | null = null;
   private currentPayload: Omit<LibraryOccupant, 'isSelf' | 'isDemo'> | null = null;
   private activeUserId: string | null = null;
   private onUpdate: ((occupants: LibraryOccupant[]) => void) | null = null;
@@ -466,6 +530,15 @@ export class LibraryPresenceClient {
 
   private isSubscribed = false;
   private hasTrackedPresence = false;
+  private channelGeneration = 0;
+  private reconnectAttempt = 0;
+  private lastHealthTickAt = 0;
+  private pendingSleepDurationMs = 0;
+  private lastAuthCheckAt = 0;
+  private resumeGraceUntil = 0;
+  private activeResumePromise: Promise<void> | null = null;
+  private pendingResume = false;
+  private lastResumeCoalesceAt = 0;
   private lastMoveBroadcastAt = 0;
   private lastSyncReplyByRequester = new Map<string, number>();
   private broadcastSeq = 0;
@@ -832,13 +905,32 @@ export class LibraryPresenceClient {
   }
 
   private pruneStaleAvatars(now = Date.now()): void {
-    let avatarsChanged = false;
-    for (const [uid, avatar] of this.remoteAvatars.entries()) {
-      if (now - avatar.updatedAt > STALE_AVATAR_MS) {
-        if (this.clearRemoteAvatar(uid)) avatarsChanged = true;
+    // Detect browser sleep/freeze before pruning so long-idle tabs grant peers a sync grace window.
+    if (this.lastHealthTickAt > 0 && now - this.lastHealthTickAt > SLEEP_JUMP_THRESHOLD_MS) {
+      this.pendingSleepDurationMs = Math.max(this.pendingSleepDurationMs, now - this.lastHealthTickAt);
+      this.lastHealthTickAt = now;
+      this.resumeGraceUntil = Math.max(this.resumeGraceUntil, now + RESUME_GRACE_MS);
+      void this.refreshAfterResume();
+    }
+
+    for (const [requesterKey, replyTs] of Array.from(this.lastSyncReplyByRequester.entries())) {
+      if (now - replyTs > SYNC_REPLY_TTL_MS) {
+        this.lastSyncReplyByRequester.delete(requesterKey);
       }
     }
-    if (avatarsChanged) this.emitAvatars();
+
+    if (now >= this.resumeGraceUntil) {
+      let avatarsChanged = false;
+      for (const [uid, avatar] of this.remoteAvatars.entries()) {
+        const staleLimit = this.remotePresenceIds.has(uid)
+          ? PRESENCE_BACKED_STALE_AVATAR_MS
+          : STALE_AVATAR_MS;
+        if (now - avatar.updatedAt > staleLimit) {
+          if (this.clearRemoteAvatar(uid)) avatarsChanged = true;
+        }
+      }
+      if (avatarsChanged) this.emitAvatars();
+    }
 
     const prevOverrideCount = this.liveDeskOverrides.size;
     if (prevOverrideCount > 0) {
@@ -930,39 +1022,202 @@ export class LibraryPresenceClient {
     if (occupantsChanged) this.emitMergedOccupants();
   }
 
-  connect(
-    userId: string,
-    onUpdate: (occupants: LibraryOccupant[]) => void,
-    onStatusChange?: (status: 'connected' | 'disconnected' | 'error') => void,
-    onLeaseLost?: () => void,
-    onAvatarsUpdate?: (avatars: RemoteAvatarState[]) => void
-  ): () => void {
-    if (!isSupabaseConfigured || !supabase) {
-      onStatusChange?.('disconnected');
-      return () => undefined;
-    }
+  private getRealtimeClient(): {
+    isConnected?: () => boolean;
+    connect?: () => void;
+    setAuth?: (token?: string | null) => Promise<void> | void;
+  } | null {
+    if (!supabase) return null;
+    const client = (supabase as unknown as {
+      realtime?: {
+        isConnected?: () => boolean;
+        connect?: () => void;
+        setAuth?: (token?: string | null) => Promise<void> | void;
+      };
+    }).realtime;
+    return client ?? null;
+  }
 
-    this.activeUserId = userId;
-    this.onUpdate = onUpdate;
-    this.onAvatarsUpdate = onAvatarsUpdate ?? null;
-    this.onStatusChange = onStatusChange ?? null;
-    this.onLeaseLost = onLeaseLost ?? null;
-    this.remoteAvatars.clear();
-    this.remoteAvatarMoveTs.clear();
-    this.remoteAvatarDeskTs.clear();
-    this.remotePresenceIds.clear();
-    this.dbOccupants.clear();
-    this.liveDeskOverrides.clear();
-    this.skewedResumeAnchors.clear();
-    this.lastOccupants = [];
-    this.fetchSeq = 0;
-    this.broadcastSeq = 0;
-    this.lastSyncReplyByRequester.clear();
-    this.activeReservePromise = null;
-    this.pendingLeaseSync = false;
-    this.isLeavingDesk = false;
+  private getAuthClient(): {
+    getSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+    refreshSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+  } | null {
+    if (!supabase) return null;
+    const auth = (supabase as unknown as {
+      auth?: {
+        getSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+        refreshSession?: () => Promise<{ data?: { session?: { access_token?: string; expires_at?: number } | null } }>;
+      };
+    }).auth;
+    return auth ?? null;
+  }
+
+  private async ensureFreshAuth(forceRefresh = false): Promise<void> {
+    const auth = this.getAuthClient();
+    const realtime = this.getRealtimeClient();
+    if (!auth && !realtime) return;
+
+    const now = Date.now();
+    this.lastAuthCheckAt = now;
+    try {
+      let accessToken: string | undefined;
+      if (auth?.getSession) {
+        const res = await auth.getSession();
+        let session = res?.data?.session ?? null;
+        const expiresAtMs =
+          typeof session?.expires_at === 'number' ? session.expires_at * 1000 : null;
+        const nearExpiry = expiresAtMs !== null && expiresAtMs - now < 90_000;
+        if (auth.refreshSession && (forceRefresh || nearExpiry || (session === null && forceRefresh))) {
+          const refreshed = await auth.refreshSession();
+          if (refreshed?.data?.session) {
+            session = refreshed.data.session;
+          }
+        }
+        accessToken = session?.access_token;
+      } else if (forceRefresh && auth?.refreshSession) {
+        const refreshed = await auth.refreshSession();
+        accessToken = refreshed?.data?.session?.access_token;
+      }
+
+      if (realtime?.setAuth) {
+        await realtime.setAuth(accessToken ?? null);
+      }
+    } catch {
+      // Keep running with existing session/token on transient refresh errors
+    }
+  }
+
+  private clearRecoveryTimers(): void {
+    if (this.reconnectTimer !== null) {
+      globalThis.clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    if (this.followUpSyncTimer !== null) {
+      globalThis.clearTimeout(this.followUpSyncTimer);
+      this.followUpSyncTimer = null;
+    }
+  }
+
+  private async teardownChannels(waitForUnsubscribe: boolean): Promise<void> {
+    const prevChannel = this.channel;
+    const prevDbChannel = this.dbChannel;
+    this.channel = null;
+    this.dbChannel = null;
     this.isSubscribed = false;
     this.hasTrackedPresence = false;
+
+    const cleanupOne = async (ch: RealtimeChannel | null) => {
+      if (!ch || !supabase) return;
+      const maybeTeardown = (ch as unknown as { teardown?: () => void }).teardown;
+      try {
+        const removePromise = Promise.resolve(supabase.removeChannel(ch));
+        if (waitForUnsubscribe) {
+          const status = await Promise.race([
+            removePromise,
+            new Promise<string>((resolve) => globalThis.setTimeout(() => resolve('timeout'), 800)),
+          ]);
+          if (status !== 'ok') {
+            maybeTeardown?.call(ch);
+          }
+        } else {
+          void removePromise.catch(() => undefined);
+        }
+      } catch {
+        maybeTeardown?.call(ch);
+      }
+    };
+
+    if (waitForUnsubscribe) {
+      await Promise.all([cleanupOne(prevChannel), cleanupOne(prevDbChannel)]);
+    } else {
+      void cleanupOne(prevChannel);
+      void cleanupOne(prevDbChannel);
+    }
+  }
+
+  private scheduleFollowUpSync(delayMs = 1_200): void {
+    if (this.followUpSyncTimer !== null) {
+      globalThis.clearTimeout(this.followUpSyncTimer);
+    }
+    const targetUserId = this.activeUserId;
+    const targetGen = this.channelGeneration;
+    this.followUpSyncTimer = globalThis.setTimeout(() => {
+      this.followUpSyncTimer = null;
+      if (
+        !this.activeUserId ||
+        this.activeUserId !== targetUserId ||
+        this.channelGeneration !== targetGen ||
+        !this.channel ||
+        !this.isSubscribed
+      ) {
+        return;
+      }
+      if (this.currentPayload) {
+        this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
+      }
+      if (this.lastPresenceState) {
+        const snapshot = { ...this.lastPresenceState, ts: Date.now() };
+        void this.channel.send({
+          type: 'broadcast',
+          event: 'avatar_move',
+          payload: snapshot,
+        });
+      }
+      void this.channel.send({
+        type: 'broadcast',
+        event: 'room_sync_request',
+        payload: { requesterId: this.activeUserId, ts: Date.now() },
+      });
+    }, delayMs);
+  }
+
+  private scheduleChannelRecovery(delayMs?: number): void {
+    if (!this.activeUserId || !supabase || this.reconnectTimer !== null) return;
+    const backoff = delayMs ?? Math.min(10_000, 1_500 * Math.pow(2, this.reconnectAttempt));
+    const expectedUserId = this.activeUserId;
+    const expectedGen = this.channelGeneration;
+    this.reconnectTimer = globalThis.setTimeout(() => {
+      this.reconnectTimer = null;
+      if (this.activeUserId !== expectedUserId || this.channelGeneration !== expectedGen) return;
+      if (typeof navigator !== 'undefined' && navigator.onLine === false) {
+        this.reconnectAttempt = Math.min(4, this.reconnectAttempt + 1);
+        this.scheduleChannelRecovery();
+        return;
+      }
+      this.reconnectAttempt = Math.min(4, this.reconnectAttempt + 1);
+      void this.recoverRealtimeChannels();
+    }, backoff);
+  }
+
+  private async recoverRealtimeChannels(skipAuthRefresh = false): Promise<void> {
+    if (!this.activeUserId || !supabase) return;
+    const expectedUserId = this.activeUserId;
+    this.clearRecoveryTimers();
+    this.resumeGraceUntil = Math.max(this.resumeGraceUntil, Date.now() + RESUME_GRACE_MS);
+
+    if (!skipAuthRefresh) {
+      await this.ensureFreshAuth(true);
+      if (this.activeUserId !== expectedUserId) return;
+    }
+
+    const realtime = this.getRealtimeClient();
+    if (realtime?.connect && realtime.isConnected?.() === false) {
+      try {
+        realtime.connect();
+      } catch {
+        // Channel subscribe below will trigger connect/recovery retry if needed
+      }
+    }
+
+    await this.teardownChannels(true);
+    if (this.activeUserId !== expectedUserId) return;
+
+    this.bindAndSubscribeChannels(expectedUserId);
+  }
+
+  private bindAndSubscribeChannels(userId: string): void {
+    if (!supabase || this.activeUserId !== userId) return;
+    const generation = ++this.channelGeneration;
 
     const channel = supabase.channel('studyhub-library-room-v1', {
       config: {
@@ -980,6 +1235,7 @@ export class LibraryPresenceClient {
         'postgres_changes',
         { event: '*', schema: 'public', table: 'library_desks' },
         () => {
+          if (generation !== this.channelGeneration || this.activeUserId !== userId) return;
           void this.fetchActiveDesks();
         }
       )
@@ -988,9 +1244,11 @@ export class LibraryPresenceClient {
     let hasSubscribedOnce = false;
     channel
       .on('presence', { event: 'sync' }, () => {
+        if (generation !== this.channelGeneration || this.activeUserId !== userId) return;
         this.syncAvatarsFromPresence();
       })
       .on('presence', { event: 'leave' }, ({ key, currentPresences, leftPresences }) => {
+        if (generation !== this.channelGeneration || this.activeUserId !== userId) return;
         if (!Array.isArray(leftPresences)) return;
         // Phoenix Presence emits `leave` for the old phx_ref on every `track()` state update;
         // only remove the avatar when no active presences remain for that user.
@@ -1010,6 +1268,7 @@ export class LibraryPresenceClient {
         if (changed) this.emitAvatars();
       })
       .on('broadcast', { event: 'avatar_move' }, ({ payload }) => {
+        if (generation !== this.channelGeneration) return;
         if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
         const rxNow = Date.now();
         const parsedWithTs = sanitizeAvatarState(payload as Record<string, unknown>, rxNow);
@@ -1054,6 +1313,7 @@ export class LibraryPresenceClient {
         }
       })
       .on('broadcast', { event: 'desk_state' }, ({ payload }) => {
+        if (generation !== this.channelGeneration) return;
         if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
         const rxNow = Date.now();
         const parsed = sanitizeDeskBroadcast(payload as Record<string, unknown>, rxNow);
@@ -1112,15 +1372,25 @@ export class LibraryPresenceClient {
         this.emitMergedOccupants();
       })
       .on('broadcast', { event: 'room_sync_request' }, ({ payload }) => {
+        if (generation !== this.channelGeneration) return;
         if (!payload || typeof payload !== 'object' || !this.activeUserId) return;
         const requesterId = (payload as Record<string, unknown>).requesterId;
         if (requesterId === this.activeUserId) return;
         this.respondToRoomSyncRequest(typeof requesterId === 'string' ? requesterId : undefined);
       })
       .subscribe((status) => {
+        if (generation !== this.channelGeneration || this.activeUserId !== userId) return;
         if (status === 'SUBSCRIBED') {
           this.isSubscribed = true;
+          this.reconnectAttempt = 0;
+          if (this.reconnectTimer !== null) {
+            globalThis.clearTimeout(this.reconnectTimer);
+            this.reconnectTimer = null;
+          }
           this.hasTrackedPresence = false;
+          if (hasSubscribedOnce) {
+            this.resumeGraceUntil = Math.max(this.resumeGraceUntil, Date.now() + RESUME_GRACE_MS);
+          }
           this.onStatusChange?.('connected');
           if (this.currentPayload) {
             this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
@@ -1148,22 +1418,104 @@ export class LibraryPresenceClient {
           this.isSubscribed = false;
           this.hasTrackedPresence = false;
           this.onStatusChange?.('error');
+          this.scheduleChannelRecovery();
         } else if (status === 'CLOSED') {
           this.isSubscribed = false;
           this.hasTrackedPresence = false;
           this.onStatusChange?.('disconnected');
+          this.scheduleChannelRecovery();
         }
       });
+  }
 
+  connect(
+    userId: string,
+    onUpdate: (occupants: LibraryOccupant[]) => void,
+    onStatusChange?: (status: 'connected' | 'disconnected' | 'error') => void,
+    onLeaseLost?: () => void,
+    onAvatarsUpdate?: (avatars: RemoteAvatarState[]) => void
+  ): () => void {
+    if (!isSupabaseConfigured || !supabase) {
+      onStatusChange?.('disconnected');
+      return () => undefined;
+    }
+
+    const startNow = Date.now();
+    this.activeUserId = userId;
+    this.onUpdate = onUpdate;
+    this.onAvatarsUpdate = onAvatarsUpdate ?? null;
+    this.onStatusChange = onStatusChange ?? null;
+    this.onLeaseLost = onLeaseLost ?? null;
+    this.remoteAvatars.clear();
+    this.remoteAvatarMoveTs.clear();
+    this.remoteAvatarDeskTs.clear();
+    this.remotePresenceIds.clear();
+    this.dbOccupants.clear();
+    this.liveDeskOverrides.clear();
+    this.skewedResumeAnchors.clear();
+    this.lastOccupants = [];
+    this.fetchSeq = 0;
+    this.broadcastSeq = 0;
+    this.lastSyncReplyByRequester.clear();
+    this.activeReservePromise = null;
+    this.leaseRenewalPromise = null;
+    this.pendingLeaseSync = false;
+    this.isLeavingDesk = false;
+    this.isSubscribed = false;
+    this.hasTrackedPresence = false;
+    this.reconnectAttempt = 0;
+    this.lastHealthTickAt = startNow;
+    this.pendingSleepDurationMs = 0;
+    this.lastAuthCheckAt = startNow;
+    this.resumeGraceUntil = 0;
+    this.activeResumePromise = null;
+    this.pendingResume = false;
+    this.lastResumeCoalesceAt = 0;
+
+    this.bindAndSubscribeChannels(userId);
     void this.fetchActiveDesks();
 
-    this.heartbeatTimer = window.setInterval(() => {
+    const handleSleepJump = (now: number): boolean => {
+      const elapsed = this.lastHealthTickAt > 0 ? now - this.lastHealthTickAt : 0;
+      const slept = elapsed > SLEEP_JUMP_THRESHOLD_MS;
+      this.lastHealthTickAt = now;
+      if (slept) {
+        this.pendingSleepDurationMs = Math.max(this.pendingSleepDurationMs, elapsed);
+        this.resumeGraceUntil = Math.max(this.resumeGraceUntil, now + RESUME_GRACE_MS);
+        void this.refreshAfterResume();
+        return true;
+      }
+      return false;
+    };
+
+    this.stopHeartbeatTimer = createBackgroundInterval(() => {
+      const now = Date.now();
+      handleSleepJump(now);
+      if (now - this.lastAuthCheckAt > 1_800_000) {
+        void this.ensureFreshAuth(false);
+      }
       if (this.currentPayload) void this.renewCurrentLease();
     }, LEASE_HEARTBEAT_MS);
 
-    this.keepaliveTimer = window.setInterval(() => {
-      if (!this.isSubscribed || !this.channel) return;
+    this.stopKeepaliveTimer = createBackgroundInterval(() => {
       const now = Date.now();
+      if (handleSleepJump(now)) return;
+      const realtime = this.getRealtimeClient();
+      if (realtime?.isConnected?.() === false) {
+        try {
+          realtime.connect?.();
+        } catch {
+          // Handled cleanly by scheduled channel recovery
+        }
+        if (!this.isSubscribed) {
+          this.scheduleChannelRecovery(500);
+        }
+        return;
+      }
+      if (!this.isSubscribed || !this.channel) {
+        if (this.activeUserId) this.scheduleChannelRecovery(1_000);
+        return;
+      }
       if (this.lastPresenceState) {
         const snapshot = { ...this.lastPresenceState, ts: now };
         this.hasTrackedPresence = true;
@@ -1179,12 +1531,14 @@ export class LibraryPresenceClient {
       }
     }, PRESENCE_KEEPALIVE_MS);
 
-    this.refreshTimer = window.setInterval(() => {
+    this.stopRefreshTimer = createBackgroundInterval(() => {
       void this.fetchActiveDesks();
     }, OCCUPANCY_REFRESH_MS);
 
-    this.pruneTimer = window.setInterval(() => {
-      this.pruneStaleAvatars();
+    this.stopPruneTimer = createBackgroundInterval(() => {
+      const now = Date.now();
+      this.pruneStaleAvatars(now);
+      this.lastHealthTickAt = now;
     }, 5_000);
 
     const handleBeforeUnload = () => {
@@ -1195,14 +1549,16 @@ export class LibraryPresenceClient {
 
     return () => {
       window.removeEventListener('beforeunload', handleBeforeUnload);
-      if (this.heartbeatTimer !== null) window.clearInterval(this.heartbeatTimer);
-      if (this.keepaliveTimer !== null) window.clearInterval(this.keepaliveTimer);
-      if (this.refreshTimer !== null) window.clearInterval(this.refreshTimer);
-      if (this.pruneTimer !== null) window.clearInterval(this.pruneTimer);
-      this.heartbeatTimer = null;
-      this.keepaliveTimer = null;
-      this.refreshTimer = null;
-      this.pruneTimer = null;
+      this.stopHeartbeatTimer?.();
+      this.stopKeepaliveTimer?.();
+      this.stopRefreshTimer?.();
+      this.stopPruneTimer?.();
+      this.stopHeartbeatTimer = null;
+      this.stopKeepaliveTimer = null;
+      this.stopRefreshTimer = null;
+      this.stopPruneTimer = null;
+      this.clearRecoveryTimers();
+      this.channelGeneration += 1;
       if (this.channel) {
         try {
           void this.channel.untrack();
@@ -1211,12 +1567,7 @@ export class LibraryPresenceClient {
         }
       }
       void this.leaveDesk();
-      if (this.channel && supabase) void supabase.removeChannel(this.channel);
-      if (this.dbChannel && supabase) void supabase.removeChannel(this.dbChannel);
-      this.channel = null;
-      this.dbChannel = null;
-      this.isSubscribed = false;
-      this.hasTrackedPresence = false;
+      void this.teardownChannels(false);
       this.lastPresenceState = null;
       this.remoteAvatars.clear();
       this.remoteAvatarMoveTs.clear();
@@ -1228,6 +1579,9 @@ export class LibraryPresenceClient {
       this.lastOccupants = [];
       this.lastSyncReplyByRequester.clear();
       this.activeReservePromise = null;
+      this.leaseRenewalPromise = null;
+      this.activeResumePromise = null;
+      this.pendingResume = false;
       this.pendingLeaseSync = false;
       this.activeUserId = null;
       this.onUpdate = null;
@@ -1412,35 +1766,116 @@ export class LibraryPresenceClient {
   }
 
   /**
-   * Re-synchronizes desks, active seat lease, and Realtime presence immediately
-   * after mobile backgrounding/sleep or network restoration.
+   * Re-synchronizes auth tokens, WebSocket/channel health, active seat lease,
+   * and Realtime presence immediately after background throttling, tab switch,
+   * long device sleep (hours), or network restoration.
    */
   async refreshAfterResume(): Promise<void> {
     if (!supabase || !this.activeUserId) return;
-    if (this.currentPayload) {
-      this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
-      await this.renewCurrentLease(true);
-    } else {
-      await this.fetchActiveDesks();
+    if (typeof document !== 'undefined' && document.visibilityState === 'hidden' && !this.currentPayload) {
+      return;
     }
-    if (this.channel && this.isSubscribed) {
-      if (this.lastPresenceState) {
-        const snapshot = { ...this.lastPresenceState, ts: Date.now() };
-        void this.channel.track(snapshot);
-        if (!this.currentPayload) {
-          void this.channel.send({
-            type: 'broadcast',
-            event: 'avatar_move',
-            payload: snapshot,
-          });
-        }
+
+    const now = Date.now();
+    this.resumeGraceUntil = Math.max(this.resumeGraceUntil, now + RESUME_GRACE_MS);
+
+    if (this.activeResumePromise) {
+      if (now - this.lastResumeCoalesceAt >= 500) {
+        this.pendingResume = true;
+        this.lastResumeCoalesceAt = now;
       }
-      void this.channel.send({
-        type: 'broadcast',
-        event: 'room_sync_request',
-        payload: { requesterId: this.activeUserId, ts: Date.now() },
-      });
+      return this.activeResumePromise;
     }
+
+    if (now - this.lastResumeCoalesceAt < 250 && this.isSubscribed) {
+      return;
+    }
+    this.lastResumeCoalesceAt = now;
+
+    const runResume = async (): Promise<void> => {
+      do {
+        this.pendingResume = false;
+        const userId = this.activeUserId;
+        if (!supabase || !userId) return;
+
+        const cycleNow = Date.now();
+        const rawElapsed = this.lastHealthTickAt > 0 ? cycleNow - this.lastHealthTickAt : 0;
+        const sleptMs = Math.max(this.pendingSleepDurationMs, rawElapsed);
+        this.pendingSleepDurationMs = 0;
+        this.lastHealthTickAt = cycleNow;
+        this.resumeGraceUntil = Math.max(this.resumeGraceUntil, cycleNow + RESUME_GRACE_MS);
+
+        const needAuthRefresh = sleptMs > 60_000 || cycleNow - this.lastAuthCheckAt > 1_200_000;
+        const alreadyForceRefreshed = sleptMs > 60_000;
+        if (sleptMs > 30_000 || needAuthRefresh) {
+          await this.ensureFreshAuth(alreadyForceRefreshed);
+          if (this.activeUserId !== userId) return;
+        }
+
+        const realtime = this.getRealtimeClient();
+        const adapter = (
+          this.channel as unknown as {
+            channelAdapter?: { isJoined?: () => boolean; isClosed?: () => boolean };
+          } | null
+        )?.channelAdapter;
+        const channelNotJoined =
+          adapter?.isClosed?.() === true || adapter?.isJoined?.() === false;
+        const needsChannelHeal =
+          !this.channel ||
+          !this.isSubscribed ||
+          realtime?.isConnected?.() === false ||
+          channelNotJoined ||
+          sleptMs > 60_000;
+
+        if (needsChannelHeal) {
+          if (this.currentPayload) {
+            await this.renewCurrentLease(true);
+          } else {
+            await this.fetchActiveDesks();
+          }
+          if (this.activeUserId !== userId) return;
+          await this.recoverRealtimeChannels(alreadyForceRefreshed);
+          if (this.activeUserId !== userId) return;
+          this.scheduleFollowUpSync(1_200);
+        } else {
+          if (this.currentPayload) {
+            this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
+            await this.renewCurrentLease(true);
+          } else {
+            await this.fetchActiveDesks();
+          }
+          if (this.activeUserId !== userId) return;
+          if (this.channel && this.isSubscribed) {
+            if (this.lastPresenceState) {
+              const snapshot = { ...this.lastPresenceState, ts: Date.now() };
+              this.hasTrackedPresence = true;
+              void this.channel.track(snapshot);
+              void this.channel.send({
+                type: 'broadcast',
+                event: 'avatar_move',
+                payload: snapshot,
+              });
+            }
+            void this.channel.send({
+              type: 'broadcast',
+              event: 'room_sync_request',
+              payload: { requesterId: userId, ts: Date.now() },
+            });
+            if (sleptMs > 15_000) {
+              this.scheduleFollowUpSync(1_200);
+            }
+          }
+        }
+      } while (this.pendingResume && this.activeUserId);
+    };
+
+    const operation = runResume();
+    this.activeResumePromise = operation.finally(() => {
+      if (this.activeResumePromise === operation) {
+        this.activeResumePromise = null;
+      }
+    });
+    return this.activeResumePromise;
   }
 
   private renewCurrentLease(forceFollowUp = false): Promise<boolean> {
@@ -1538,8 +1973,28 @@ export class LibraryPresenceClient {
 
       const reserveResult = Array.isArray(reserveData) ? reserveData[0] : reserveData;
       if (reserveResult?.acquired === true) {
-        this.currentPayload = { ...this.currentPayload, lastHeartbeat: Date.now() };
+        const now = Date.now();
+        this.currentPayload = { ...this.currentPayload, lastHeartbeat: now };
         this.onStatusChange?.('connected');
+        this.broadcastDeskState(this.currentPayload.deskIndex, this.currentPayload);
+        if (this.lastPresenceState && this.channel && this.isSubscribed) {
+          this.lastPresenceState = {
+            ...this.lastPresenceState,
+            deskIndex: this.currentPayload.deskIndex,
+            studyMode: this.currentPayload.studyMode,
+            isStudying: this.currentPayload.isStudying,
+            isPaused: this.currentPayload.isPaused,
+            isMoving: false,
+          };
+          const snapshot = { ...this.lastPresenceState, ts: now };
+          this.hasTrackedPresence = true;
+          void this.channel.track(snapshot);
+          void this.channel.send({
+            type: 'broadcast',
+            event: 'avatar_move',
+            payload: snapshot,
+          });
+        }
         if (this.pendingLeaseSync) continue;
         await this.fetchActiveDesks();
         if (this.pendingLeaseSync) continue;
