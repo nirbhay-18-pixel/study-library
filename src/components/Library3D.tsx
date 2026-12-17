@@ -75,6 +75,7 @@ import {
   getSideBookshelfZPositions,
   isBlockedPlayerPosition,
   isPointNearEntranceDoor,
+  resolveUnblockedPlayerPosition,
   shouldExitLibraryViaGate,
   type RoomBounds,
 } from '../utils/libraryLayout';
@@ -2593,6 +2594,27 @@ function PlayerCharacter({
     const isMoving = activeSpeed > 0.04;
     input.intensity = Math.min(1.2, activeSpeed / 2.65);
 
+    const doorAllowExit = isDoorOpenRef.current || remoteDoorOpenRef.current;
+    if (
+      isBlockedPlayerPosition(
+        playerPositionRef.current.x,
+        playerPositionRef.current.z,
+        deskPositions,
+        roomBounds,
+        doorAllowExit
+      )
+    ) {
+      const [safeX, safeZ] = resolveUnblockedPlayerPosition(
+        playerPositionRef.current.x,
+        playerPositionRef.current.z,
+        deskPositions,
+        roomBounds,
+        doorAllowExit
+      );
+      playerPositionRef.current.x = safeX;
+      playerPositionRef.current.z = safeZ;
+    }
+
     if (isMoving) {
       const nextX = THREE.MathUtils.clamp(
         playerPositionRef.current.x + velocityRef.current.x * dt,
@@ -2622,7 +2644,7 @@ function PlayerCharacter({
         autoOpenedDoorZoneRef.current = false;
       }
 
-      const doorAllowExit = isDoorOpenRef.current || remoteDoorOpenRef.current;
+      const effectiveDoorAllowExit = isDoorOpenRef.current || remoteDoorOpenRef.current;
 
       if (
         !isBlockedPlayerPosition(
@@ -2630,7 +2652,7 @@ function PlayerCharacter({
           playerPositionRef.current.z,
           deskPositions,
           roomBounds,
-          doorAllowExit
+          effectiveDoorAllowExit
         )
       ) {
         playerPositionRef.current.x = nextX;
@@ -2643,7 +2665,7 @@ function PlayerCharacter({
           nextZ,
           deskPositions,
           roomBounds,
-          doorAllowExit
+          effectiveDoorAllowExit
         )
       ) {
         playerPositionRef.current.z = nextZ;
@@ -2728,36 +2750,53 @@ function RemotePlayerCharacter({
   avatar,
   assets,
   visualPositionsRef,
+  deskPositions,
+  roomBounds,
 }: {
   avatar: RemoteAvatarState;
   assets: SharedLibraryAssets;
   visualPositionsRef: MutableRefObject<Map<string, { x: number; z: number }>>;
+  deskPositions: Array<[number, number, number]>;
+  roomBounds: RoomBounds;
 }) {
   const groupRef = useRef<THREE.Group>(null);
   const remoteMovingRef = useRef(avatar.isMoving);
-  const initialTransform = useMemo(
-    () => ({
-      position: [avatar.x, getLibraryEntranceElevation(avatar.x, avatar.z), avatar.z] as [
+  const initialTransform = useMemo(() => {
+    const [safeX, safeZ] = resolveUnblockedPlayerPosition(
+      avatar.x,
+      avatar.z,
+      deskPositions,
+      roomBounds,
+      true
+    );
+    return {
+      position: [safeX, getLibraryEntranceElevation(safeX, safeZ), safeZ] as [
         number,
         number,
         number,
       ],
       rotation: [0, avatar.rotationY, 0] as [number, number, number],
-    }),
+    };
     // Only seed the mount-time group transform so subsequent R3F renders never
     // overwrite smooth per-frame interpolation with React props.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-    []
-  );
+  }, []);
   const targetRef = useRef({
     x: avatar.x,
     z: avatar.z,
     rotY: avatar.rotationY,
     isMoving: avatar.isMoving,
   });
+  const [safeTargetX, safeTargetZ] = resolveUnblockedPlayerPosition(
+    avatar.x,
+    avatar.z,
+    deskPositions,
+    roomBounds,
+    true
+  );
   targetRef.current = {
-    x: avatar.x,
-    z: avatar.z,
+    x: safeTargetX,
+    z: safeTargetZ,
     rotY: avatar.rotationY,
     isMoving: avatar.isMoving,
   };
@@ -3126,6 +3165,8 @@ const LibraryScene = memo(function LibraryScene({
           avatar={avatar}
           assets={assets}
           visualPositionsRef={remoteVisualPositionsRef}
+          deskPositions={deskPositions}
+          roomBounds={roomBounds}
         />
       ))}
 

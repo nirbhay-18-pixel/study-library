@@ -2,10 +2,13 @@ import { describe, expect, it } from 'vitest';
 import * as THREE from 'three';
 import {
   CHAIR_Z_OFFSET,
+  DESK_TOP_HALF_DEPTH,
+  DESK_TOP_HALF_WIDTH,
   ENTRANCE_PORCH_MIN_Z,
   ENTRANCE_STAIRS_MIN_Z,
   LIBRARY_CAMPUS_ENTRY_POS,
   MAX_LIBRARY_DESKS,
+  PLAYER_COLLISION_RADIUS,
   computeRoomSeatCount,
   createDeskPositions,
   findNearestReachableDesk,
@@ -17,6 +20,7 @@ import {
   isBlockedPlayerPosition,
   isPointNearEntranceDoor,
   resolveThirdPersonCameraPosition,
+  resolveUnblockedPlayerPosition,
   shouldExitLibraryViaGate,
   shouldOpenEntranceDoor,
 } from '../utils/libraryLayout';
@@ -288,5 +292,32 @@ describe('Library Layout, Entrance, 4-Side Sitting, Per-Desk Mode & Camera Bound
     expect(shouldExitLibraryViaGate(0, bounds.minZ - 0.2, bounds)).toBe(false);
     expect(shouldExitLibraryViaGate(0, bounds.minZ - 0.55, bounds)).toBe(true);
     expect(shouldExitLibraryViaGate(2.1, bounds.minZ - 0.65, bounds)).toBe(false);
+  });
+
+  it('prevents standing characters from clipping into desks/chairs and pushes overlapping coordinates clear', () => {
+    const desks = createDeskPositions(8);
+    const bounds = getRoomBounds(8);
+    const [dx, , dz] = desks[2]; // Desk 3 at (1.08, -2.2)
+
+    // Positions within body radius of the tabletop or chair must be blocked
+    expect(isBlockedPlayerPosition(dx - (DESK_TOP_HALF_WIDTH + 0.05), dz, desks, bounds)).toBe(true);
+    expect(isBlockedPlayerPosition(dx + (DESK_TOP_HALF_WIDTH + 0.05), dz, desks, bounds)).toBe(true);
+    expect(isBlockedPlayerPosition(dx, dz + (DESK_TOP_HALF_DEPTH + 0.05), desks, bounds)).toBe(true);
+    expect(isBlockedPlayerPosition(dx, dz - 0.95, desks, bounds)).toBe(true);
+
+    // Character body radius clear of tabletop/chair remains walkable and still reaches Desk 3
+    expect(isBlockedPlayerPosition(dx - (DESK_TOP_HALF_WIDTH + PLAYER_COLLISION_RADIUS + 0.03), dz, desks, bounds)).toBe(false);
+    expect(isBlockedPlayerPosition(dx, dz + (DESK_TOP_HALF_DEPTH + PLAYER_COLLISION_RADIUS + 0.03), desks, bounds)).toBe(false);
+
+    // Any overlapping coordinate (local or remote) resolves cleanly outside the desk footprint
+    for (const [badX, badZ] of [
+      [dx - (DESK_TOP_HALF_WIDTH + 0.02), dz],
+      [dx, dz + (DESK_TOP_HALF_DEPTH + 0.02)],
+      [dx, dz],
+      [dx, dz - 0.7],
+    ] as const) {
+      const [rx, rz] = resolveUnblockedPlayerPosition(badX, badZ, desks, bounds);
+      expect(isBlockedPlayerPosition(rx, rz, desks, bounds)).toBe(false);
+    }
   });
 });

@@ -11,6 +11,9 @@ export const DESK_X_POSITIONS = [-3.18, -1.08, 1.08, 3.18] as const;
 export const DESK_ROW_START_Z = -2.2;
 export const DESK_ROW_SPACING = 3.2;
 export const CHAIR_Z_OFFSET = -0.64;
+export const DESK_TOP_HALF_WIDTH = 0.6;
+export const DESK_TOP_HALF_DEPTH = 0.36;
+export const PLAYER_COLLISION_RADIUS = 0.25;
 
 export const ENTRANCE_DOOR_HALF_WIDTH = 1.05;
 export const ENTRANCE_PORCH_MIN_Z = -6.7;
@@ -117,31 +120,50 @@ export function getSideBookshelfZPositions(roomBounds: RoomBounds): number[] {
 export function getFurnitureCollisionBoxes(roomBounds: RoomBounds): Box2D[] {
   const boxes: Box2D[] = [
     // Back-wall bookcases sit flush at minZ = -5.0 well away from the central doorway (|x| <= 1.05)
-    { minX: -5.35, maxX: -3.05, minZ: -4.95, maxZ: -4.35, maxY: 2.55 },
-    { minX: 3.05, maxX: 5.35, minZ: -4.95, maxZ: -4.35, maxY: 2.55 },
-    // Rolling book trolley & plants in corners away from doorway and aisles
-    { minX: 3.7, maxX: 4.7, minZ: roomBounds.maxZ - 1.35, maxZ: roomBounds.maxZ - 0.65, maxY: 1.0 },
-    { minX: -5.0, maxX: -4.3, minZ: roomBounds.maxZ - 1.45, maxZ: roomBounds.maxZ - 0.75, maxY: 1.1 },
-    { minX: -4.95, maxX: -4.35, minZ: -3.85, maxZ: -3.25, maxY: 1.1 },
-    { minX: 4.35, maxX: 4.95, minZ: -3.85, maxZ: -3.25, maxY: 1.1 },
+    { minX: -5.35, maxX: -2.98, minZ: -4.95, maxZ: -4.12, maxY: 2.55 },
+    { minX: 2.98, maxX: 5.35, minZ: -4.95, maxZ: -4.12, maxY: 2.55 },
+    // Rolling book trolley & plants in corners padded with character body clearance
+    { minX: 3.55, maxX: 4.85, minZ: roomBounds.maxZ - 1.48, maxZ: roomBounds.maxZ - 0.52, maxY: 1.0 },
+    { minX: -5.2, maxX: -4.15, minZ: roomBounds.maxZ - 1.58, maxZ: roomBounds.maxZ - 0.62, maxY: 1.1 },
+    { minX: -5.2, maxX: -4.15, minZ: -4.03, maxZ: -3.07, maxY: 1.1 },
+    { minX: 4.15, maxX: 5.2, minZ: -4.03, maxZ: -3.07, maxY: 1.1 },
   ];
 
   for (const z of getSideBookshelfZPositions(roomBounds)) {
-    boxes.push({ minX: -5.55, maxX: -4.85, minZ: z - 1.25, maxZ: z + 1.25, maxY: 2.55 });
-    boxes.push({ minX: 4.85, maxX: 5.55, minZ: z - 1.25, maxZ: z + 1.25, maxY: 2.55 });
+    boxes.push({ minX: -5.65, maxX: -4.76, minZ: z - 1.32, maxZ: z + 1.32, maxY: 2.55 });
+    boxes.push({ minX: 4.76, maxX: 5.65, minZ: z - 1.32, maxZ: z + 1.32, maxY: 2.55 });
   }
 
   return boxes;
 }
 
 export function getDeskCollisionBoxes(deskPositions: Array<[number, number, number]>): Box2D[] {
-  return deskPositions.map(([dx, , dz]) => ({
-    minX: dx - 0.62,
-    maxX: dx + 0.62,
-    minZ: dz - 0.94,
-    maxZ: dz + 0.38,
-    maxY: 1.05,
-  }));
+  const boxes: Box2D[] = [];
+  const deskHalfW = DESK_TOP_HALF_WIDTH + PLAYER_COLLISION_RADIUS;
+  const deskHalfD = DESK_TOP_HALF_DEPTH + PLAYER_COLLISION_RADIUS;
+  const chairHalfW = 0.26 + PLAYER_COLLISION_RADIUS;
+  const chairBackZ = -0.91 - PLAYER_COLLISION_RADIUS;
+
+  for (const [dx, , dz] of deskPositions) {
+    // Tabletop collision box with character radius so torso/feet never clip the wood edges
+    boxes.push({
+      minX: dx - deskHalfW,
+      maxX: dx + deskHalfW,
+      minZ: dz - deskHalfD,
+      maxZ: dz + deskHalfD,
+      maxY: 1.05,
+    });
+    // Chair collision box behind the desk so side aisles curve naturally around the chair
+    boxes.push({
+      minX: dx - chairHalfW,
+      maxX: dx + chairHalfW,
+      minZ: dz + chairBackZ,
+      maxZ: dz - 0.36,
+      maxY: 1.05,
+    });
+  }
+
+  return boxes;
 }
 
 /**
@@ -234,6 +256,79 @@ export function isBlockedPlayerPosition(
   }
 
   return false;
+}
+
+/**
+ * Resolves any position overlapping a desk, chair, wall, or closed door to the
+ * nearest unblocked standing coordinate so characters never remain stuck inside furniture.
+ */
+export function resolveUnblockedPlayerPosition(
+  x: number,
+  z: number,
+  deskPositions: Array<[number, number, number]>,
+  roomBounds: RoomBounds,
+  doorOpen = true
+): [number, number] {
+  const safeX = Number.isFinite(x) ? x : 0;
+  const safeZ = Number.isFinite(z) ? z : 0.2;
+  if (!isBlockedPlayerPosition(safeX, safeZ, deskPositions, roomBounds, doorOpen)) {
+    return [safeX, safeZ];
+  }
+
+  const boxes = [
+    ...getDeskCollisionBoxes(deskPositions),
+    ...getFurnitureCollisionBoxes(roomBounds),
+  ];
+  const candidates: Array<[number, number, number]> = [];
+  const margin = 0.02;
+
+  for (const box of boxes) {
+    if (safeX >= box.minX && safeX <= box.maxX && safeZ >= box.minZ && safeZ <= box.maxZ) {
+      const faceCandidates: Array<[number, number]> = [
+        [box.minX - margin, safeZ],
+        [box.maxX + margin, safeZ],
+        [safeX, box.minZ - margin],
+        [safeX, box.maxZ + margin],
+      ];
+      for (const [cx, cz] of faceCandidates) {
+        candidates.push([cx, cz, Math.hypot(cx - safeX, cz - safeZ)]);
+      }
+    }
+  }
+
+  if (!doorOpen && safeZ <= roomBounds.minZ + 0.14) {
+    candidates.push([
+      Math.max(-ENTRANCE_PASSAGE_HALF_WIDTH, Math.min(ENTRANCE_PASSAGE_HALF_WIDTH, safeX)),
+      roomBounds.minZ + 0.18,
+      Math.abs(roomBounds.minZ + 0.18 - safeZ),
+    ]);
+  }
+
+  candidates.sort((a, b) => a[2] - b[2]);
+  for (const [cx, cz] of candidates) {
+    if (!isBlockedPlayerPosition(cx, cz, deskPositions, roomBounds, doorOpen)) {
+      return [cx, cz];
+    }
+  }
+
+  const clampedX = Math.max(-roomBounds.halfWidth + 0.9, Math.min(roomBounds.halfWidth - 0.9, safeX));
+  const clampedZ = Math.max(roomBounds.walkMinZ + 0.05, Math.min(roomBounds.walkMaxZ - 0.05, safeZ));
+  if (!isBlockedPlayerPosition(clampedX, clampedZ, deskPositions, roomBounds, doorOpen)) {
+    return [clampedX, clampedZ];
+  }
+
+  for (const r of [0.25, 0.5, 0.85, 1.25, 1.75]) {
+    for (let i = 0; i < 12; i++) {
+      const a = (i * Math.PI * 2) / 12;
+      const cx = clampedX + Math.cos(a) * r;
+      const cz = clampedZ + Math.sin(a) * r;
+      if (!isBlockedPlayerPosition(cx, cz, deskPositions, roomBounds, doorOpen)) {
+        return [cx, cz];
+      }
+    }
+  }
+
+  return [0, Math.min(roomBounds.walkMaxZ, 0.2)];
 }
 
 /**
